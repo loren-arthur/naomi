@@ -9,20 +9,33 @@ Small mutable state held across wake cycles. The planner's input context for eac
 ```rust
 struct WorkingMemory {
     current_observation: Option<Observation>,
-    pending: VecDeque<ToolCall>,           // the plan = a queue of tool calls
+    active_plan: Option<Plan>,             // structured: goal + steps with reasons
+    cursor: usize,                         // index of the next step to execute
     recent_outcomes: VecDeque<String>,     // bounded ring of outcome text
     retrieved: Vec<RetrievedSlot>,         // what hippocampus surfaced
     conversation: VecDeque<Message>,       // sliding window
 }
 
+struct Plan {
+    goal: String,                          // why this plan exists
+    steps: Vec<Step>,
+    parent: Option<PlanRef>,               // reserved for future hierarchical plans
+}
+
+struct Step {
+    action: Action,                        // (tool_name, args)
+    reason: String,                        // why this step, in service of the goal
+    expected_outcome: String,              // what we predict happens
+}
+
+struct Action {
+    tool_name: String,
+    args: Value,
+}
+
 struct Message {
     role: Role,                            // User | Naomi | System
     text: String,
-}
-
-struct ToolCall {
-    tool_name: String,
-    args: Value,
 }
 
 // Internal — the planner sees only `content`.
@@ -36,9 +49,15 @@ No IDs, no timestamps in the struct. The trace has those if anything ever needs 
 
 ## The plan
 
-A plan is `VecDeque<ToolCall>`. Often one element (`message(text)`) for typical chat cycles. Multi-step plans are just longer queues. There is no separate `Plan` struct, no `step_index`, no `expected_outcome_text` carried in WM — expected outcomes live in trace's `PlannerProposal` events at the moment the planner emitted them.
+The active plan is a structured `Plan` object: a goal, a list of steps, and a cursor pointing at the next step to execute. Each step carries the action, its reason (why this step toward the goal), and an expected outcome.
 
-Empty queue + new observation = next cycle.
+Goal and per-step reasons are first-class because (a) reflection-time RPE is computed per-step against the step's stated reason, (b) "why did you do X?" is answered by retrieving the executed step and returning its reason — no separate explanation generator. Without these fields, both jobs become much harder.
+
+A "plan" can be a single step (a routine `message(text)` cycle) or many. The cursor advances as steps execute; cursor at end + new observation = the planner is engaged to build the next plan.
+
+`parent: Option<PlanRef>` is reserved for future hierarchical plans (sub-plans nested under a longer-running goal). v1 leaves it `None` and treats the field as forward-compatibility.
+
+v1 holds at most one active plan. Working memory's API does not bake "exactly one" assumptions into method signatures — extending to a `Vec<Plan>` for parallel goals is intended to be additive, not a rewrite.
 
 ## Update rules
 
@@ -47,8 +66,9 @@ WM is updated by the orchestrator in response to events. The planner does not wr
 | Trigger | Effect |
 |---|---|
 | `Observation` arrives | `current_observation` set; baseline retrieval inserts new `RetrievedSlot`s; new turn appended to `conversation` |
-| `PlanCommit` | `pending` populated from the chosen candidate's tool calls |
-| `ExecutorResult` | front of `pending` popped; outcome text appended to `recent_outcomes` |
+| `PlanCommit` | `active_plan` set to the committed Plan; `cursor` reset to 0 |
+| `ExecutorResult` | `cursor` incremented; outcome text appended to `recent_outcomes`; if `cursor == active_plan.steps.len()`, plan is exhausted (next observation engages the planner) |
+| `Nap` | `active_plan` cleared, `retrieved` cleared, `recent_outcomes` cleared, `conversation` cleared. `current_observation` cleared. Long-term stores (hippocampus, trace) untouched. |
 | Cycle tick | `retrieved` scores updated (see below); sub-floor slots dropped; bounded buffers trim |
 
 Every change emits a `WorkingMemoryUpdate` trace event with the diff. The amygdala's trunk consumes those events like any other, so WM evolution is implicit in the amygdala's continuous state.
@@ -76,7 +96,7 @@ The amygdala's valence at the moment of insertion seeds the score — items surf
 When the planner composes its context, the orchestrator renders WM into text:
 
 - `current_observation.text` (or full structured form per channel)
-- `pending` rendered as a plan summary
+- `active_plan` rendered as: goal + numbered steps with reason + expected outcome each, with the cursor marked
 - `recent_outcomes` joined as recent-history text
 - `retrieved[*].content` joined as retrieved-context text — `score` is not rendered
 - `conversation` rendered as role-tagged messages
@@ -91,16 +111,16 @@ Recovery on restart: load the latest checkpoint; replay `WorkingMemoryUpdate` ev
 
 ## Pressure contribution
 
-WM is the dominant contributor to `context_pressure` on the neuromod bus, which drives nap/sleep scheduling. The bus controller computes:
+WM is the dominant contributor to `context_pressure` on the neuromod bus. The bus controller computes:
 
 ```
 context_pressure = render(WorkingMemory).token_count / planner_context_window
 ```
 
-When pressure crosses the soft-nap threshold, a nap compacts the conversation buffer (oldest messages collapse into a summary line; originals remain in trace + hippocampus).
+`context_pressure` is informational in v1 — it surfaces "we're getting full" but doesn't auto-trigger a nap or sleep. Both modes are user-invoked. When the user triggers a nap, WM clears as described above and `context_pressure` drops naturally on the next render.
 
 ## Open questions
 
-- **Conversation overflow handling.** Hard drop oldest vs. summarize-into-a-leading-line at nap. Default: summarize at nap; hard drop only as a fallback if pressure spikes between naps.
-- **Multiple parallel plans.** One plan, one queue, one conversation for now. Multi-channel concurrency generalizes to a `HashMap<ChannelId, _>` once it earns its keep.
+- **Multiple parallel plans.** One plan for now. Multi-channel / multi-goal concurrency generalizes to `Vec<Plan>` (or `HashMap<ChannelId, Plan>`) once it earns its keep; the API tries not to bake in single-plan assumptions.
 - **Persistence backing.** Checkpoint blob format — JSON, MessagePack, or Rust-native serde+bincode. Default: bincode for speed; JSON for debug builds.
+- **Conversation overflow between naps.** With nap user-triggered, a long conversation can fill WM before a nap is invoked. Soft option: planner sees `context_pressure` in its bus snapshot and self-throttles (more concise outputs); hard option: a configurable drop-oldest fallback. Default: soft.

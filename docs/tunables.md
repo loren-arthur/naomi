@@ -18,14 +18,12 @@ This doc is the authoritative list. Per-component docs reference parameters by n
 | `RELEVANCE_BOOST` | 1.0 | Score floor when a slot is relevant to current obs |
 | `FLOOR` | 0.1 | Drop slots whose score falls below this |
 
-## Hippocampus ([hippocampus.md](wake/hippocampus.md), [hippocampus_archiver.md](sleep/hippocampus_archiver.md))
+## Hippocampus ([hippocampus.md](wake/hippocampus.md))
 
 | Parameter | Starting guess | Notes |
 |---|---|---|
 | `BASELINE_RETRIEVAL_K` | 5 | Top-K episodes returned per auto-retrieval |
-| `DEEP_RECALL_K` | 20 | Top-K for planner-invoked recall |
-| `HOT_INDEX_CAP` | 10K episodes | Hot retrieval index size; archiver enforces |
-| `SUMMARIZE_THRESHOLD` | mid-tier score | Episodes below this get summary-only in hot index |
+| `DEEP_RECALL_K` | 20 | Top-K for planner-invoked recall (when `deep_recall` tool exists) |
 | `RECENCY_WEIGHT_α` | 0.3 | Weight of recency in baseline score |
 | `IMPORTANCE_WEIGHT_β` | 0.4 | Weight of `\|valence\|` in baseline score |
 | `SIMILARITY_WEIGHT_γ` | 0.3 | Weight of embedding distance in baseline score |
@@ -57,10 +55,8 @@ This doc is the authoritative list. Per-component docs reference parameters by n
 | `AROUSAL_HALFLIFE` | seconds-to-minutes | Decay time constant; calibrate empirically |
 | `AROUSAL_MAX` | 5.0 | Clamp to prevent runaway |
 | `CONTEXT_PRESSURE_CONCISE` | 0.5 | Above: planner prefers concise outputs |
-| `CONTEXT_PRESSURE_NAP_SOFT` | 0.7 | Schedule a nap on next quiet moment |
-| `CONTEXT_PRESSURE_NAP_HARD` | 0.85 | Force nap; escalate to sleep if insufficient |
-| `CONTEXT_PRESSURE_SLEEP` | 0.95 | Hard yield to sleep |
-| `TONIC_REWARD_HALFLIFE` | hours | EMA constant |
+| `TONIC_REWARD_BASELINE` | 0.0 | Reset target on nap |
+| `TONIC_REWARD_HALFLIFE` | hours | EMA constant over reflection-emitted goal-progress labels |
 
 ## Planner ([planner.md](wake/planner.md))
 
@@ -70,11 +66,11 @@ This doc is the authoritative list. Per-component docs reference parameters by n
 | Planner model | Opus-class default | revisit on cost |
 | Reasoning logging | text + tokens, prefix-deduped | Storage tradeoff |
 
-## Replay buffer ([replay_buffer.md](sleep/replay_buffer.md))
+## Replay sampling (function over the trace, not a component)
 
 | Parameter | Starting guess | Notes |
 |---|---|---|
-| `BATCH_SIZE_PRIMARY` | 1 | Episodes per batch as primary |
+| `BATCH_SIZE_PRIMARY` | 1 | Episodes per reflection batch as primary |
 | `BATCH_SIZE_CONTEXT` | 2–5 | Context episodes per batch |
 | `BATCH_TOKEN_BUDGET` | ~100K | Per-batch context budget |
 | `REPLAY_PRIORITY_WEIGHT_α` | 0.5 | Weight of `replay_priority` in sample weight |
@@ -91,41 +87,31 @@ This doc is the authoritative list. Per-component docs reference parameters by n
 | Reflection model | Opus-class initially | Try Haiku-class for cost once a quality bar is established |
 | `REPLAY_PRIORITY_FLOOR` | mid-tier | Skip episodes with `replay_priority` below this |
 
-## Multi-head trainer ([multi_head_trainer.md](sleep/multi_head_trainer.md))
+## Trainer ([multi_head_trainer.md](sleep/multi_head_trainer.md))
 
 | Parameter | Starting guess | Notes |
 |---|---|---|
-| Method (amygdala trunk) | LoRA fine-tune on replay-mixed batches | with periodic shrink-perturb |
-| Method (arousal/valence heads) | supervised regression on reflector labels | small MLPs |
+| Method (planner DPO) | DPO over `PreferencePair` events on a LoRA adapter | preferences are over whole `Plan` objects |
+| Method (amygdala trunk + heads) | LoRA fine-tune on replay-mixed batches | with periodic shrink-perturb |
 | Method (RND predictor) | continuous online SGD vs. frozen target | runs during wake, not sleep |
 | Method (hippo re-ranker) | supervised regression on retrieval-usefulness labels | small MLP |
-| Held-out eval size | ~50 episodes | Initial; expand thereafter |
-| Rehearsal fraction per batch | 0.2 | Older labeled examples mixed in to prevent catastrophic forgetting |
-| Eval-pass threshold for deploy | small positive delta vs. previous | Tune to balance progress vs. stability |
+| Rehearsal fraction per batch | 0.2 | Older labeled examples mixed in to slow catastrophic drift |
 
-## Sleep scheduler ([scheduler.md](sleep/scheduler.md))
-
-| Parameter | Starting guess | Notes |
-|---|---|---|
-| `IDLE_THRESHOLD` | minutes | No-observation window that triggers sleep |
-| `SLEEP_HARD_TIMEOUT` | several hours | Cap; save partial progress and roll back rest |
-| `TRIGGER_TRACE_VOLUME` | event count | Backlog threshold |
+No deploy gate, no held-out eval set in v1. New weights deploy unconditionally — see "individuality not excellence."
 
 ## SHY pruner ([shy_pruner.md](sleep/shy_pruner.md))
 
 | Parameter | Starting guess | Notes |
 |---|---|---|
-| `SHY_SEMANTIC_DECAY` | 0.95 | Per-cycle salience multiplier on semantic store entries |
-| `SHY_SKILL_DECAY` | 0.95 | On skill recency factor |
-| `SHY_HIPPO_DECAY` | 0.9 | On hippocampus episode `replay_priority` |
-| `SHY_FLOOR` | small | Below floor → archive (still photographic; salience-only effect) |
+| `SHY_HIPPO_DECAY` | 0.95 | Per-cycle multiplier on hippocampus episode `replay_priority` |
+| `SHY_REINFORCE_BUMP` | 0.1 | Score added when an episode is reinforced (re-retrieved or labeled high-impact) |
 
 ## Nap ([nap.md](sleep/nap.md))
 
 | Parameter | Starting guess | Notes |
 |---|---|---|
-| `MIN_NAP_INTERVAL` | minutes | Frequency cap to avoid pathological loops |
-| Compaction model | Haiku-class | Small LM for summarization |
+| `AROUSAL_BASELINE` | 1.0 | Reset target for `arousal` (also defined under Neuromod bus) |
+| `TONIC_REWARD_BASELINE` | 0.0 | Reset target for `tonic_reward` |
 
 ## Calibration approach
 

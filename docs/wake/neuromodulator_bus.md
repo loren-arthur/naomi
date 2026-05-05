@@ -14,11 +14,12 @@ The bus is the right place for "global hyperparameters as a function of state."
 
 | Channel | Source | Effect on downstream |
 |---|---|---|
-| `arousal` | bumped by `arousal_delta` from amygdala and cerebellum prediction error; decays toward baseline | planner temperature / exploration; planner engagement threshold (low arousal = short-circuit more readily); amygdala interrupt threshold |
-| `tonic_reward` | EMA of realized rewards (computed at sleep time; placeholder during wake) | planner time horizon / patience; selector commitment depth |
-| `phasic_RPE` | per-event reward prediction error (computed at sleep time) | quiet during wake; consumed by sleep-time training |
-| `context_pressure` | computed from current planner-context occupancy (WM + conversation + retrieval + overhead) ÷ planner context window | drives nap/sleep scheduling; modulates planner conciseness |
-| `mode` | `Wake \| Napping \| Sleep`; flipped by the nap/sleep scheduler | gates the wake loop; flips ACh-style encoding-vs-consolidation behavior |
+| `arousal` | bumped by `arousal_delta` from amygdala and (future) cerebellum prediction error; decays toward baseline | planner temperature / exploration; planner engagement threshold (low arousal = short-circuit more readily); amygdala interrupt threshold |
+| `tonic_reward` | EMA of realized goal-progress labels (computed at sleep time; placeholder during wake) | planner time horizon / patience; selector commitment depth |
+| `context_pressure` | computed from current planner-context occupancy (WM + conversation + retrieval + overhead) ÷ planner context window | informational in v1; surfaces "we're getting full" so the planner can self-throttle conciseness; does not auto-trigger nap/sleep (those are user-invoked) |
+| `mode` | `Wake \| Napping \| Sleep`; flipped when the user invokes nap or sleep | gates the wake loop; flips ACh-style encoding-vs-consolidation behavior |
+
+`phasic_RPE` is **not** on the bus. RPE is per-event and semantic ("did this advance the goal" — a planner judgment), produced retrospectively during reflection as `OutcomeLabel { kind: GoalProgress }`. It lives in the trace, not in standing bus state. `tonic_reward` is the running aggregate of those labels — that *does* belong on the bus because the planner reads it as a continuously-meaningful baseline.
 
 ## Schema
 
@@ -26,7 +27,6 @@ The bus is the right place for "global hyperparameters as a function of state."
 struct NeuromodSnapshot {
     arousal: f32,
     tonic_reward: f32,
-    phasic_rpe: f32,
     context_pressure: f32,    // 0.0 → 1.0, fraction of planner context used
     mode: Mode,
     snapshot_id: Uuid,
@@ -35,24 +35,21 @@ struct NeuromodSnapshot {
 
 enum Mode {
     Wake,
-    Napping,    // light maintenance; brief pause
+    Napping,    // inter-task reset; brief
     Sleep,      // full offline
 }
 ```
 
 ## context_pressure thresholds
 
-Bands are named (defaults in [../tunables.md](../tunables.md)):
+Bands are named (defaults in [../tunables.md](../tunables.md)). In v1, only the conciseness band has automatic effect; nap and sleep are user-invoked regardless of pressure.
 
 | Band | Effect |
 |---|---|
 | below `CONTEXT_PRESSURE_CONCISE` | no action |
-| `CONTEXT_PRESSURE_CONCISE` → `_NAP_SOFT` | planner prefers concise outputs |
-| `_NAP_SOFT` → `_NAP_HARD` | schedule a nap on next quiet moment |
-| `_NAP_HARD` → `_SLEEP` | force a nap; if it can't free enough, escalate to sleep |
-| above `CONTEXT_PRESSURE_SLEEP` | hard yield — complete current cycle, immediately enter sleep |
+| `CONTEXT_PRESSURE_CONCISE` and above | planner prefers concise outputs |
 
-A nap that successfully compacts conversation and recent_outcomes brings `context_pressure` back down; the channel updates naturally as the bus recomputes occupancy. If a nap can't free enough headroom (e.g., the active plan is itself too large), the scheduler escalates to sleep.
+When the user invokes a nap, WM clears (Tier 1 + Tier 2 + active plan + conversation; long-term stores untouched), and `context_pressure` drops naturally on the next render. Future automatic triggering can layer thresholds back on without changing the channel itself.
 
 ## Behavior
 
@@ -65,11 +62,10 @@ A nap that successfully compacts conversation and recent_outcomes brings `contex
 
 | Channel | Behavior |
 |---|---|
-| `arousal` | exponential decay toward `AROUSAL_BASELINE` with `AROUSAL_HALFLIFE`; clamped to `AROUSAL_MAX` to prevent runaway. |
-| `tonic_reward` | exponential moving average over realized rewards (`TONIC_REWARD_HALFLIFE`). |
-| `phasic_RPE` | discrete; cleared after consumption. |
-| `context_pressure` | recomputed each cycle from actual planner-context occupancy; not a decay process — drops when nap/sleep frees space. |
-| `mode` | discrete; flipped by the nap/sleep scheduler. |
+| `arousal` | exponential decay toward `AROUSAL_BASELINE` with `AROUSAL_HALFLIFE`; clamped to `AROUSAL_MAX` to prevent runaway. Reset to baseline on nap. |
+| `tonic_reward` | exponential moving average over reflection-emitted goal-progress labels (`TONIC_REWARD_HALFLIFE`). Reset to baseline on nap. |
+| `context_pressure` | recomputed each cycle from actual planner-context occupancy; not a decay process — drops when WM is cleared at nap. |
+| `mode` | discrete; flipped when the user invokes nap or sleep. |
 
 ## Who reads what
 
@@ -86,9 +82,9 @@ A nap that successfully compacts conversation and recent_outcomes brings `contex
 | Writer | Channel | Trigger |
 |---|---|---|
 | Amygdala | `arousal_delta` → `arousal` | every firing |
-| Cerebellum | `arousal` | large prediction error |
-| Nap/sleep scheduler | `mode`, `context_pressure` | flip wake → napping → wake; or wake → sleep → wake |
-| Outcome detector | `phasic_RPE`, `tonic_reward` | offline updates |
+| Cerebellum (future) | `arousal` | large prediction error |
+| User-invoked nap/sleep | `mode`; `arousal` and `tonic_reward` reset on nap | wake ↔ napping; wake ↔ sleep |
+| Reflection (sleep) | `tonic_reward` | EMA update from emitted `OutcomeLabel { kind: GoalProgress }` |
 
 ## Open questions
 
@@ -98,6 +94,6 @@ A nap that successfully compacts conversation and recent_outcomes brings `contex
 
 ## Future
 
-- **Sleep cycle scheduling** lives here (RAS analog) — flips `mode` based on time, idle detection, or queue depth.
+- **Automatic nap/sleep triggering** — flip `mode` based on `context_pressure`, idle detection, or queue depth (RAS analog). v1 keeps these user-invoked.
 - **More channels** as components are added (e.g., a `confidence` channel from the cerebellum, a `mood` channel separate from arousal).
-- **Modulator-driven plasticity gating** at sleep time — phasic RPE marks which synapses get updated.
+- **Recent-error-rate** as a derived channel if any wake-time consumer needs it; computed from a window of trace events rather than maintained as standing state.

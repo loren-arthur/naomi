@@ -8,7 +8,8 @@ Stateless dispatch of `(tool, args)` to whatever real-world API actually runs it
 
 ## Inputs
 
-- `PlanCommit` from the planner with the chosen candidate (tool + args).
+- `PlanCommit` from the planner — a structured `Plan` (goal + steps with reasons + expected outcomes).
+- A `step_index: u32` from the orchestrator naming which step to dispatch this cycle (the working memory cursor).
 - Tool registry (which tool name maps to which implementation).
 
 ## Outputs
@@ -30,11 +31,12 @@ The `ExecutorResult` is logged to the trace and posted back as a fresh `Observat
 
 ## Behavior
 
-1. Receive `ExecutorCall` event from `PlanCommit`.
-2. Look up tool implementation by name.
-3. Dispatch (sync or async; single-threaded → async-but-awaited).
-4. Wrap the result in `ExecutorResult`, log to trace.
-5. The orchestrator pushes the result through the sensor pipeline as the next `Observation`.
+1. Read step `i = working_memory.cursor` from the active plan's `steps`.
+2. Emit `ExecutorCall { tool: step.action.tool_name, args: step.action.args, kind: External(step_index: i) }`. The `step_index` lets the trace link this dispatch back to its committed step in `PlanCommit.plan` — that is the chain "why did you do X?" walks.
+3. Look up tool implementation by name.
+4. Dispatch (sync or async; single-threaded → async-but-awaited).
+5. Wrap the result in `ExecutorResult`, log to trace.
+6. The orchestrator pushes the result through the sensor pipeline as the next `Observation`.
 
 ## Tool registry
 
@@ -85,6 +87,7 @@ The amygdala can interrupt and the planner can override. That handles "this look
 
 ## Future
 
-- **Skill library:** planner-defined composite tools that get added to the registry at sleep time after Voyager-style verification.
+- **Skill library:** planner-defined composite tools that get added to the registry at sleep time after Voyager-style verification. Deferred — v1 has manually added tools only.
+- **Tool lookup tool:** when the registry grows past the system-prompt budget, a meta-tool that searches the registry by description so the planner only has to know about a tool when it needs one.
 - **Per-tool cost & latency profiling**, fed to the planner for cost-aware action selection (vmPFC-as-tool reads this).
 - **Async / parallel dispatch** for independent steps in a plan.

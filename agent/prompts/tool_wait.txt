@@ -1,0 +1,1 @@
+wait — Take no external action this cycle. Use when nothing is pressing and reflection or research would also be unwarranted. Empty tag.

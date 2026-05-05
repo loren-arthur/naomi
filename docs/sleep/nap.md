@@ -1,63 +1,67 @@
 # Nap
 
-Light maintenance. Strict subset of full sleep — no training, no consolidation, no schema work. Frees enough context that wake can keep running.
+Inter-task ephemeral-state reset. Disjoint from sleep — different job, not a subset.
 
 ## Purpose
 
-`context_pressure` rises during a long wake session. A nap brings it back down without paying the full cost of sleep. Wake can resume in minutes.
+Between tasks, naomi should not carry over: the prior task's primed context (Tier 1), pattern-matched retrievals from the prior task (Tier 2), or elevated arousal / running reward state from the prior task. A nap clears all of those so the next task starts on a clean slate.
 
-Biological analog: a power nap. Recovers attention and consolidates very recent material; doesn't do the heavy restorative work of full sleep.
+Long-term stores (hippocampus, trace, weights) are untouched. Nothing is lost — the trace and hippocampus still hold everything that just happened. The reset is purely ephemeral wake state.
+
+Biological analog: not a power nap (those consolidate). Closer to "stepping out of the room and coming back" — a contextual reset between conversational or task scopes.
 
 ## Trigger
 
-Scheduler enters nap when `context_pressure` is in the [0.7, 0.95) band, on a quiet moment (no in-flight tool call). Above 0.95 escalates straight to sleep.
+User-invoked in v1. No automatic threshold. The user signals "we're done with that task" and naomi naps before the next task begins.
+
+Future automatic triggers (not v1): planner-emitted "task complete" signal, `context_pressure` over a threshold, or idle detection.
 
 ## Phases
 
 ```
-1. Trigger          context_pressure trips threshold
-2. Pause wake       finish the current cycle, hold the next
-3. Compact          conversation buffer summarized; old recent_outcomes collapsed
-4. Persist          flush hippocampus writes; refresh embedding index
-5. Resume wake      flip mode back to Wake; context_pressure recomputes lower
+1. Trigger          user invokes nap
+2. Pause wake       finish the current cycle, hold the next observation
+3. Reset             clear ephemeral state (see table below)
+4. Resume wake      flip mode back to Wake
 ```
 
-No training, no labeling, no schema work. Anything that touches model weights is sleep, not nap.
+No training, no labeling, no compaction. Anything that touches model weights or long-term storage is sleep, not nap.
 
-## Compaction operations
+## Reset operations
 
 | Target | Action |
 |---|---|
-| `WorkingMemory.conversation.messages` | Collapse oldest messages (above the buffer cap) into `conversation.summary` via a small-LM call |
-| `WorkingMemory.recent_outcomes` | Drop oldest, summarize tail into `notes` if relevant |
-| `WorkingMemory.notes` | If notes have ballooned, summarize |
-| Hippocampus write queue | Flush pending writes; rebuild any cached indexes |
-| Embedding index | Refresh / repack to reclaim space |
-
-The compaction LM should be small (Haiku-class). Default summary prompt: "Compress the following messages preserving any commitments, preferences, and unresolved questions."
+| `WorkingMemory.active_plan` | clear |
+| `WorkingMemory.cursor` | reset to 0 |
+| `WorkingMemory.recent_outcomes` | clear |
+| `WorkingMemory.retrieved` (Tier 2) | clear |
+| `WorkingMemory.conversation` | clear |
+| `WorkingMemory.current_observation` | clear |
+| `NeuromodSnapshot.arousal` | reset to `AROUSAL_BASELINE` |
+| `NeuromodSnapshot.tonic_reward` | reset to `TONIC_REWARD_BASELINE` |
+| Hippocampus, trace, model weights | **untouched** |
 
 ## Inputs / outputs
 
-- **In:** current `WorkingMemory`, hippocampus state, `NeuromodSnapshot`.
-- **Out:** updated `WorkingMemory` (compacted), updated hippocampus indexes.
-- **Trace:** `WorkingMemoryUpdate` events for the compaction; a `NapDone` event at the end.
+- **In:** current `WorkingMemory`, current `NeuromodSnapshot`.
+- **Out:** cleared `WorkingMemory`, reset `NeuromodSnapshot`.
+- **Trace:** `WorkingMemoryUpdate` events for the resets; a `NapStart` and `NapEnd` event bracketing.
 
 ## Failure handling
 
-Naps are simple enough that failures are rare. If summarization fails (LM error), drop oldest messages without summarizing — the trace still has them, so nothing is lost. Log a `NapFailure` event.
+Nap is mechanically trivial — a few field assignments. There's no LM call to fail, no I/O beyond the trace write. The only failure mode is a crash mid-reset; recovery on restart proceeds as normal (latest checkpoint + JSONL replay).
 
 ## State
 
-Stateless across naps; each nap reads current state and rewrites it.
+Stateless. Each nap reads current state and rewrites it.
 
 ## Open questions
 
-- **Compaction summary quality.** A bad summary loses important context. Spot-check by occasionally including the summary + recent messages in a reflection batch and asking the planner if anything was lost.
-- **Backpressure.** If observations arrive while napping, queue or drop? Default: queue (bounded), drop the oldest if the queue overflows.
-- **Frequency cap.** Avoid pathological nap-loops (compact, immediately re-fill, compact again). Minimum interval between naps; if pressure stays high, escalate to sleep.
+- **Conversation continuity across naps.** If the user genuinely wants to revisit the prior task, the conversation is gone from Tier 1 — the planner has to retrieve it from the hippocampus. Acceptable in v1 (the trace is photographic; retrieval works), but we should watch whether explicit "let me clear my head" feels natural to invoke.
+- **Partial nap.** Should there be a finer-grained reset that clears only the active plan + recent outcomes but keeps Tier 2 retrievals warm? Probably not in v1 — adds a knob with no clear justification yet.
+- **Automatic triggering signals.** Planner-emitted "task complete" is the most plausible candidate; design later, not now.
 
 ## Future
 
-- **Smart compaction:** use the planner (when context allows) to do better summarization than a small LM.
-- **Hippocampus mini-replay during nap:** an "awake SWR" analog that does a tiny bit of consolidation without full sleep.
-- **Per-channel compaction:** compact email-channel conversation harder than active chat conversation.
+- **Automatic nap triggers** based on planner signals, idle, or pressure.
+- **Pre-nap snapshot** so the user can restore the prior task's context if they say "actually, let's go back to that."

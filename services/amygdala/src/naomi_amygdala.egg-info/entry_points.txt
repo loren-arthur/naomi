@@ -1,0 +1,2 @@
+[console_scripts]
+naomi-amygdala = amygdala_service.cli:main

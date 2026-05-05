@@ -146,9 +146,9 @@ The trunk uses its pretrained tokenizer (RWKV-7 or Mamba2 BPE) extended with res
 
 Scalars from prior states (e.g., previous `arousal`) are *not* tokenized into the stream — they are concatenated as auxiliary inputs to the head MLPs, following DreamerV3's reward/discount handling pattern.
 
-## Replay buffer for trunk fine-tune
+## Replay sampling for trunk fine-tune
 
-Trunk fine-tune at sleep uses replay-mixed batches: recent trace tokens biased by recency, with a uniform tail sampled from the full historical trace. This is structurally similar to but distinct from the planner's reflection replay buffer (which samples episodes for reflection); they share the underlying trace but compose batches differently. See [replay_buffer.md](../sleep/replay_buffer.md).
+Trunk fine-tune at sleep uses replay-mixed batches: recent trace tokens biased by recency, with a uniform tail sampled from the full historical trace. This is structurally similar to but distinct from the planner's reflection sampling (which composes episode batches for reflection prompts); they share the underlying trace but compose batches differently. Replay sampling is a query function over the trace, not a separate component.
 
 ## Why RND alone for novelty (rejected: Plan2Explore-style ensemble disagreement)
 

@@ -1,1 +1,18 @@
 **/target/**
+
+# Naomi runtime data — traces, checkpoints, per-user; never check in.
+naomi-data/
+naomi-data-*/
+
+# Python venvs and caches
+**/.venv/
+**/__pycache__/
+*.pyc
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+
+# Stray pip artifacts
+=*

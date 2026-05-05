@@ -1,0 +1,19 @@
+[package]
+name = "naomi-inference"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+naomi-trace = { path = "../trace" }
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+base64.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

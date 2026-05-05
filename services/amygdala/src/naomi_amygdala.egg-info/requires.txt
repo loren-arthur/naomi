@@ -1,0 +1,14 @@
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+pydantic>=2.7.0
+torch>=2.3.0
+numpy>=1.26.0
+transformers>=4.44.0
+tokenizers>=0.20.0
+safetensors>=0.4.0
+huggingface-hub>=0.24.0
+flash-linear-attention>=0.1.0
+
+[dev]
+pytest>=8.0.0
+httpx>=0.27.0

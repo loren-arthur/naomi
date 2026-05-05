@@ -1,0 +1,41 @@
+[project]
+name = "naomi-amygdala"
+version = "0.1.0"
+description = "Naomi amygdala trunk service: streaming SSM + valence/arousal/novelty heads"
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.30.0",
+    "pydantic>=2.7.0",
+    "torch>=2.3.0",
+    "numpy>=1.26.0",
+    "transformers>=4.44.0",
+    "tokenizers>=0.20.0",
+    "safetensors>=0.4.0",
+    "huggingface-hub>=0.24.0",
+    # Flash Linear Attention — required by RWKV-7 HF models when loaded
+    # with `trust_remote_code=True`. Imported as `fla`. Not strictly
+    # needed when running `--use-mock-trunk`, but installing it
+    # unconditionally keeps the real-trunk path one command away.
+    "flash-linear-attention>=0.1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "httpx>=0.27.0",
+]
+
+[project.scripts]
+naomi-amygdala = "amygdala_service.cli:main"
+
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"

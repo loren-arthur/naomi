@@ -77,14 +77,11 @@ Daily cadence uses (1); periodic consolidation uses (2). See **Adapter chain and
 
 | Phase | What runs | Cost |
 |---|---|---|
-| Reflection | Planner inference over batched trace + hindsight prompts; emits OutcomeLabels, SchemaSeeds, SkillSeeds, self-preferences | ~30-60 min per day's traces (mostly prefill) |
-| Direct labelers | MSE, text-match, deterministic | minutes |
-| Predictor-head training | Amygdala (and later forward model, value head, conflict monitor) | minutes per head |
-| Planner LoRA training | Unsloth QLoRA SFT on traces | hours |
-| DPO | Frozen Q4 reference + adapter training | hours |
-| Hippocampus archival | TTL + summary writes | trivial |
-| Validate | Planner held-out eval | tens of minutes |
-| Deploy | LoRA hot-swap or merge+requantize | minutes |
+| Reflection | Planner inference over batched trace + hindsight prompts; emits `OutcomeLabel` (GoalProgress / Valence / Arousal / Novelty / InterruptShouldHaveBeen) and `PreferencePair` events | ~30-60 min per day's traces (mostly prefill) |
+| Amygdala training | LoRA on trunk + supervised heads on reflection labels | minutes |
+| Planner DPO | LoRA adapter trained on `PreferencePair` events | hours |
+| SHY salience decay | Multiplicative decay over hippocampus retrieval scores | trivial |
+| Deploy | LoRA hot-swap or merge+requantize, unconditionally (no eval gate) | minutes |
 
 Total nightly sleep envelope: 1-3 hours typical. Comfortably an overnight job.
 

@@ -1,0 +1,1 @@
+take_nap — Take a nap. Summarizes your current working state, clears short-term memory, and re-seeds with the summary so you keep continuity. Use when context_pressure is high or focus has drifted across many unrelated topics. Optional reason="..." attribute.

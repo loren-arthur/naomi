@@ -25,9 +25,9 @@ Branch on (active plan?) × (amygdala interrupt?):
    ▼
 Planner (when engaged)
    • inputs: obs + retrieved episodes + amygdala signal + working memory + neuromod bus
-   • output: candidate actions, each as (action, expected_outcome_text)
+   • output: candidate Plans, each = { goal, steps: [{action, reason, expected_outcome}] }
    • amygdala scores each candidate; interrupts retry-loop the planner (capped ~2–3)
-   • commits final plan to working memory
+   • commits final Plan to working memory
    │
    ▼
 Executor (external action only)
@@ -71,14 +71,14 @@ Most cycles short-circuit. The planner is engaged only when (a) there is no acti
 
 ## Nap vs. sleep (the offline modes wake yields to)
 
-Wake doesn't run forever — context pressure forces periodic offline maintenance. Two distinct modes:
+Both are user-invoked in v1 — no automatic scheduler.
 
 | Mode | Duration | What runs | Effect on wake |
 |---|---|---|---|
-| **Nap** | minutes | Compact conversation buffer; collapse old `recent_outcomes`; persist hippocampus writes; refresh embedding index. No model training. | Brief pause, then wake resumes |
-| **Sleep** | hours | Everything in nap + multi-head training, schema extraction, skill library consolidation, salience decay, outcome attribution | `mode` flips to `Sleep`; wake yields fully until done |
+| **Nap** | seconds | Inter-task reset: clear Tier 1 (active plan, recent outcomes, conversation), clear Tier 2 (promoted retrievals), reset `arousal` and `tonic_reward` to baseline. Long-term stores untouched. | Brief pause, then wake resumes on a clean slate |
+| **Sleep** | hours | Reflection (planner reads traces with hindsight, emits RPE / amygdala / DPO labels), training (planner DPO + amygdala heads), salience decay over hippocampus retrieval scores. | `mode` flips to `Sleep`; wake yields fully until done |
 
-The neuromodulator bus's `context_pressure` channel triggers both.
+The neuromod bus's `context_pressure` channel is informational and lets the planner self-throttle conciseness when full; it does not auto-trigger either mode.
 
 ## Reading order
 

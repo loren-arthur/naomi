@@ -29,19 +29,32 @@ The slow, expensive, smart component. Produces candidate actions, selects among 
 ```
 PlannerProposal {
     iteration_n: u32,
-    candidates: Vec<Candidate>,
+    candidates: Vec<Plan>,            // each candidate is a full structured Plan
     reasoning_text: String,
 }
 
-Candidate {
-    action: Action,
-    expected_outcome_text: String,    // required — gives the amygdala
-}                                     // something to compare against later
+Plan {
+    goal: String,                     // why this plan exists
+    steps: Vec<Step>,
+    parent: Option<PlanRef>,          // None in v1; reserved for hierarchical plans
+}
+
+Step {
+    action: Action,                   // (tool_name, args)
+    reason: String,                   // why this step, in service of the goal
+    expected_outcome: String,         // what we predict happens
+}
 ```
 
-After the amygdala-gating retry loop terminates, the planner emits a `PlanCommit { chosen_candidate_idx, source_proposal_id }` and writes the resulting plan to working memory.
+After the amygdala-gating retry loop terminates, the planner emits `PlanCommit { plan: Plan, source_proposal_id }` and writes the resulting Plan to working memory.
 
-`expected_outcome_text` is mandatory. The amygdala uses it on subsequent cycles to detect divergence ("the actual result doesn't match what the planner expected"). Without it, the "no progress" signal is uncomputable.
+All three of `goal`, per-step `reason`, and per-step `expected_outcome` are mandatory:
+
+- `expected_outcome` is what the amygdala compares against on subsequent cycles to detect divergence ("the actual result doesn't match what the planner expected").
+- `reason` is what reflection compares against at sleep ("did this step achieve what its reason said it would?") — RPE is per-step against the reason. It's also what the user sees when asking "why did you do X."
+- `goal` is what reflection rolls per-step RPE up to ("did the plan as a whole advance the goal?") and what gives steps their context.
+
+A "plan" can be a single step (a routine `message(text)` reply with reason "answer the user's question") or many. Single-step plans are not a special case.
 
 ## State
 
@@ -58,12 +71,15 @@ After the amygdala-gating retry loop terminates, the planner emits a `PlanCommit
 
 ## Plan amendment vs. replan
 
-When engaged on a mid-plan interrupt, the planner can:
-- **Continue** unchanged (override the interrupt, justify why).
-- **Amend** — keep some steps, revise others.
-- **Replan** — discard the current plan and build a fresh one.
+When engaged on a mid-plan interrupt, the planner has three levels of revision available, distinguishable in the trace:
 
-The choice is the planner's. The trace records which one happened via the `WorkingMemoryUpdate` diff (kept steps vs. replaced steps).
+- **Revise the reason.** Same action, better justification (e.g., "I'm doing this for X" → "I'm doing this for Y, which is the actual reason given the new info").
+- **Revise the step.** Different action, same goal — keep some prior steps, replace others.
+- **Revise the goal.** Discard the plan entirely; the goal itself was wrong (escalate to user, abandon, pivot).
+
+A pure **continue** (override the interrupt, justify why) is a special case of "revise the reason" where the new reason is the override justification.
+
+The choice is the planner's. The trace records which level of revision happened via the new `Plan` versus the prior one — same goal + overlapping steps with revised reasons = revise-the-reason; same goal + replaced steps = revise-the-step; new goal = revise-the-goal.
 
 ## Internal-tool support
 
@@ -84,6 +100,7 @@ When `predict_outcome`, `deep_recall`, `estimate_value`, `check_conflict` are ad
 
 ## Future
 
-- **Internal cognitive tools** — see overview.
+- **Internal cognitive tools** (`predict_outcome`, `deep_recall`, `estimate_value`, `check_conflict`) — see overview.
+- **Hierarchical planning** — sub-plans nested under longer-running goals (`Plan.parent` becomes `Some`). Reflection then has multi-level RPE: did the step advance the sub-goal, did the sub-goal advance the parent goal?
+- **Parallel plans** — multiple active plans at once (e.g., a long-running research goal alongside a short conversational reply). Working memory holds `Vec<Plan>`; the planner picks which to advance per cycle.
 - **Distilled fast planner** for routine cases (the "habit" path; biological analog is dorsolateral striatum taking over from PFC).
-- **Hierarchical planning** — subgoals, plan trees, plan caching.

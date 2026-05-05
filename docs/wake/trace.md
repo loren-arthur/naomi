@@ -63,19 +63,23 @@ Wake-emitted:
 | Type | Payload (sketch) | parent_id points to | Notes |
 |---|---|---|---|
 | `Observation` | `{ channel, raw, structured, source?, sensitivity }` | (none — opens a cycle) OR prior `ExecutorResult` | first event of a cycle |
-| `NeuromodSnapshot` | `{ arousal, tonic_reward, phasic_rpe, mode, context_pressure }` | (none) | cycle start + on significant changes |
+| `NeuromodSnapshot` | `{ arousal, tonic_reward, mode, context_pressure }` | (none) | cycle start + on significant changes |
 | `WorkingMemoryUpdate` | `{ diff, plan_id }` | (none) | every change to WM |
 | `HippoRetrieval` | `{ query, episode_ids[], scores[] }` | `Observation` | baseline auto-retrieval |
 | `AmygdalaReadout` | `{ readout_kind: Input \| Candidate(idx), valence, arousal, novelty, interrupt_strength, rnd_loss, state_hash }` | `Observation` (input) or `PlannerProposal` (candidate) | scalar readout from continuously-running trunk |
-| `PlannerProposal` | `{ iteration_n, candidates[], reasoning_text }` | `Observation` (first) or prior `PlannerProposal` (retry) | one per planner pass |
+| `PlannerProposal` | `{ iteration_n, candidates: Vec<Plan>, reasoning_text }` | `Observation` (first) or prior `PlannerProposal` (retry) | one per planner pass; each candidate is a full structured Plan |
 | `Interrupt` | `{ candidate_idx, strength }` | `AmygdalaReadout` | only when interrupt_strength > threshold at action commit |
 | `Override` | `{ candidate_idx, justification }` | `Interrupt` | planner proceeded anyway |
-| `PlanCommit` | `{ chosen_candidate_idx, source_proposal_id }` | `PlannerProposal` | closes planning phase |
-| `ExecutorCall` | `{ tool, args, kind: External \| Internal }` | `PlanCommit` (external) or planner step (internal) | one per dispatch |
+| `PlanCommit` | `{ plan: Plan, source_proposal_id }` | `PlannerProposal` | closes planning phase; full Plan with goal + per-step reasons |
+| `ExecutorCall` | `{ tool, args, kind: External(step_index: u32) \| Internal }` | `PlanCommit` (external, with step_index) or `PlannerProposal` (internal tool call inside a planning step) | one per dispatch |
 | `ExecutorResult` | `{ output, error?, latency_ms }` | `ExecutorCall` | becomes next cycle's `Observation` parent |
 | `HippoWrite` | `{ summary_text, summary_embedding_ref, tags, thread_id, replay_priority, bulk_ingested }` | `Observation` (cycle opener) | one per CycleEnd |
 | `CycleEnd` | `{ terminal_status }` | `Observation` (cycle opener) | durability boundary |
 | `AmygdalaStateCheckpoint` | `{ state_blob_ref }` | (none) | written at each nap |
+
+The `Plan` struct (defined in `working_memory.md`) is `{ goal: String, steps: Vec<Step> }` where `Step = { action: Action, reason: String, expected_outcome: String }`. Goal and per-step reasons are first-class — they make reflection-time RPE per-step (against each step's reason) and answer user-facing "why did you do X" by lookup against `PlanCommit` referenced by an `ExecutorCall.kind = External(step_index)`.
+
+`phasic_RPE` is **not** a NeuromodSnapshot field. RPE is a planner judgment ("did this advance the goal"), produced retrospectively at sleep as a `ReflectionLabel`, not maintained as wake-time bus state.
 
 Sleep-emitted (reflection and training jobs write back to the trace):
 
@@ -83,11 +87,9 @@ Sleep-emitted (reflection and training jobs write back to the trace):
 |---|---|---|---|
 | `SleepCycleStart` | `{ trigger_reason, checkpoint_ref }` | (none) | structural marker |
 | `Reflection` | `{ episodes: Vec<CycleId>, reasoning_text }` | `SleepCycleStart` | one per reflection batch |
-| `OutcomeLabel` | `{ subject_event_id, label_kind, value }` | the event being labeled | reflector emits these for downstream training |
-| `PlannerPreference` | `{ chosen_event_id, rejected_event_id, rationale }` | `Reflection` | DPO data |
-| `SchemaSeed` | `{ pattern, evidence_event_ids[] }` | `Reflection` | for semantic store |
-| `SkillSeed` | `{ procedure, evidence_event_ids[] }` | `Reflection` | for skill library |
-| `TrainingRun` | `{ component, checkpoint_before, checkpoint_after, eval_delta, deployed: bool }` | `SleepCycleStart` | one per training job |
+| `OutcomeLabel` | `{ subject_event_id, label_kind, value, rationale }` | the event being labeled | reflector emits these; `label_kind` covers per-step `GoalProgress` (RPE), `Valence`, `Arousal`, `Novelty`, `InterruptShouldHaveBeen` |
+| `PlannerPreference` | `{ chosen_event_id, rejected_event_id, rationale }` | `Reflection` | DPO data; preference is over (action + reason) tuples, not bare actions |
+| `TrainingRun` | `{ component, checkpoint_before, checkpoint_after }` | `SleepCycleStart` | one per training job; new weights deploy unconditionally — no eval gate (see "individuality not excellence") |
 | `SleepCycleEnd` | `{ status, checkpoint_ref }` | `SleepCycleStart` | structural marker |
 
 ## Annotation events (the back-fill pattern)
@@ -148,14 +150,11 @@ The schema lets sleep-time training reconstruct training pairs unambiguously. Wh
 |---|---|---|
 | Amygdala trunk | tokens rendered from full event stream | next-token prediction (self-supervised) |
 | RND predictor (online) | tokens rendered from each new event | frozen RND target outputs |
-| Arousal head | trunk hidden state at `AmygdalaReadout` | `OutcomeLabel { kind: Arousal }` from reflection |
-| Valence head | trunk hidden state at `AmygdalaReadout` | `OutcomeLabel { kind: Valence }` from reflection |
-| Hippocampus re-ranker | `HippoRetrieval` + back-fill annotation | `used_by_planner` + outcome usefulness |
-| Planner LoRA (SFT) | full cycles | `OutcomeLabel { kind: Success }` |
-| Planner DPO | `PlannerPreference` triples | (label is intrinsic to the preference) |
-| Planner override training | `Interrupt` + `Override` | downstream outcome chain |
-| Cerebellum (forward model) | `ExecutorCall { tool: "predict_outcome" }` + result | next external `ExecutorResult` |
-| Skill library extraction | successful trajectories | `SkillSeed` evidence chains |
+| Arousal / Valence / Novelty heads | trunk hidden state at `AmygdalaReadout` | matching `OutcomeLabel { kind }` from reflection |
+| Interrupt head | trunk hidden state at `AmygdalaReadout` (Candidate readouts) | `OutcomeLabel { kind: InterruptShouldHaveBeen }` from reflection |
+| Hippocampus re-ranker | `HippoRetrieval` + back-fill annotation | `used_by_planner` + downstream outcome chain |
+| Planner DPO | `PlannerPreference` triples (over action + reason tuples) | (label is intrinsic to the preference) |
+| Planner override training | `Interrupt` + `Override` pairs | `OutcomeLabel { kind: GoalProgress }` on the resulting trajectory |
 
 Every component that emits a prediction is a future training target — see `wake/overview.md` principle 9.
 
@@ -178,7 +177,7 @@ At-rest encryption on the JSONL files is the deployment-level concern; AES with 
 
 Cold-tier compaction at sleep: events older than a threshold, in cycles with `replay_priority` below a floor, get compressed (zstd over JSONL). Content-preserving — no events lost — only disk format changes. Recent events stay uncompressed for fast access.
 
-Hot index for retrieval (the vector store) is bounded independently by the hippocampus archiver; that's a separate concern.
+There is no separate "hippocampus archiver" component. Embedding happens at write (CycleEnd `HippoWrite` produces summary + embedding inline). Retrieval-score decay is handled by SHY at sleep. Cold/hot split, if it ever becomes necessary for retrieval speed, is a future optimization on the vector store; not a v1 concern.
 
 ## Open questions
 
@@ -190,7 +189,7 @@ Hot index for retrieval (the vector store) is bounded independently by the hippo
 
 ## Future
 
-- **Outcome detector** is subsumed by the planner-as-reflector — no separate module. Reflection emits `OutcomeLabel` events that downstream training jobs consume.
-- **Multi-head trainer** reads the trace + outcome labels to compute per-component losses across all training targets above.
-- **Schema extraction** reads clusters of related episodes via `Reflection.episodes` chains, emits `SchemaSeed` events for the semantic store.
-- **Skill library extraction** reads successful trajectories, emits `SkillSeed` events.
+- **Outcome detector and direct labelers** are both subsumed: outcome judgment is a planner-as-reflector job (RPE = "did this advance the goal" is semantic, not a text-match), so no deterministic labeler component exists. Reflection emits `OutcomeLabel` events that downstream training jobs consume.
+- **Trainer** reads the trace + outcome labels to compute per-component losses. In v1 this means two jobs (planner DPO, amygdala heads); the framework is reused as future predictors (cerebellum, vmPFC, OFC, ACC) come online as planner-callable tools.
+- **Hierarchical and parallel plans.** The current `Plan` is single-level and singular. Future extensions: a `parent: Option<PlanRef>` field for sub-plans of larger goals, and working memory holding a set of active plans rather than one. Trace events should not bake in "exactly one active plan" assumptions; `WorkingMemoryUpdate.plan_id` already supports multiple via the diff payload.
+- **Skill library and semantic store.** Both deferred. Tools are manually added in v1; schema extraction is not run. If revived, they would land as new event types (`SkillSeed`, `SchemaSeed`) emitted by reflection — the schema-evolution rules permit this without breaking older readers.

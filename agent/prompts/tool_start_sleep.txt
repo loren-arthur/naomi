@@ -1,0 +1,1 @@
+start_sleep — Begin a sleep cycle: full reflection, labeling of recent actions, and training. Use when there has been substantial wake activity since your last sleep AND nothing urgent is pending. Optional reason="..." attribute.
