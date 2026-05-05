@@ -21,6 +21,7 @@ pub mod neuromod;
 pub mod parser;
 pub mod prompts;
 pub mod pump;
+pub mod recovery;
 pub mod render;
 pub mod sensor;
 pub mod sleep;

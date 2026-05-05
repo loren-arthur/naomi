@@ -77,6 +77,11 @@ struct Cli {
     /// Off by default; the existing stdin path is the safe fallback.
     #[arg(long)]
     tui: bool,
+
+    /// Skip startup recovery: ignore prior trace + amygdala checkpoint
+    /// and start with empty WM / fresh amygdala session. Off by default.
+    #[arg(long)]
+    no_recover: bool,
 }
 
 #[tokio::main]
@@ -132,6 +137,33 @@ async fn main() -> Result<()> {
     let mut bus = NeuromodBus::default();
     let mut wm = WorkingMemory::default();
     let mut hippo = InMemoryHippocampus::new(cli.embedder_dim);
+
+    // ---- recovery (begin) -----------------------------------------------
+    // Replay the on-disk trace into a fresh WM and remember the latest
+    // amygdala checkpoint blob, so a restart resumes mid-conversation
+    // rather than waking up amnesiac. Best-effort: any failure here
+    // logs and falls back to a fresh start.
+    let recovered_checkpoint_path: Option<PathBuf> = if cli.no_recover {
+        None
+    } else {
+        match naomi_orchestrator::recovery::recover(&cli.data_dir.join("events")).await {
+            Ok(rec) => {
+                info!(
+                    cycles = rec.cycles_recovered,
+                    turns = rec.turns_recovered,
+                    "recovered prior state from trace",
+                );
+                wm = rec.wm;
+                bus = rec.neuromod;
+                rec.last_checkpoint_path
+            }
+            Err(e) => {
+                warn!(error = %e, "recovery failed; starting fresh");
+                None
+            }
+        }
+    };
+    // ---- recovery (end) -------------------------------------------------
 
     // 5. Lifecycle handle, shared by lifecycle tools and the pump.
     let lifecycle = LifecycleHandle::new();
@@ -215,7 +247,26 @@ async fn main() -> Result<()> {
         }
     };
 
-    let session = amygdala.open_session(naomi_id).await?;
+    let session = if let Some(blob_path) = recovered_checkpoint_path {
+        match tokio::fs::read(&blob_path).await {
+            Ok(blob) => match amygdala.restore_session(naomi_id, blob).await {
+                Ok(sid) => {
+                    info!(path = %blob_path.display(), "amygdala session restored");
+                    sid
+                }
+                Err(e) => {
+                    warn!(error = %e, "amygdala restore failed; opening fresh");
+                    amygdala.open_session(naomi_id).await?
+                }
+            },
+            Err(e) => {
+                warn!(error = %e, "checkpoint blob read failed; opening fresh");
+                amygdala.open_session(naomi_id).await?
+            }
+        }
+    } else {
+        amygdala.open_session(naomi_id).await?
+    };
 
     info!(
         naomi_id = %naomi_id,

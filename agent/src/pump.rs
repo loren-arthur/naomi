@@ -7,11 +7,11 @@
 //! sleep `idle_poll_interval_ms` to avoid busy-waiting. Idle "thinking"
 //! cadence is set by the `ClockSensor`'s own interval, not the pump.
 //!
-//! Naps and sleep here are minimal: they emit `NapStart`/`NapEnd`
-//! (resp. `SleepCycleStart`/`SleepCycleEnd`) into the trace and clear
-//! the appropriate state. The actual summarization (nap) and reflection
-//! /training (sleep) calls land later as separate passes that read the
-//! trace; the pump's job is just the lifecycle plumbing.
+//! The pump owns the lifecycle bracket: it emits `NapStart`/`NapEnd`
+//! and `SleepCycleStart`/`SleepCycleEnd`, clears the appropriate
+//! state, and stamps `last_sleep`. Body work — nap summarization and
+//! the sleep pipeline (reflection → training-stub → SHY decay) —
+//! lives in `pump::run_nap` and [`crate::sleep`] respectively.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -20,13 +20,15 @@ use tokio::sync::Mutex as TokioMutex;
 
 use naomi_inference::{
     AdapterId, AmygdalaTrunk, ChatCompletionRequest, ChatMessage, ChatRole, Embedder, Planner,
-    SamplingConfig, SessionId,
+    PlannerAsJudge, SamplingConfig, SessionId,
 };
 use naomi_trace::{
-    CycleId, Event, NapEnd, NapStart, Payload, SleepCycleEnd, SleepCycleStart, SleepStatus,
-    ThreadId, TraceWriter, event::Clock,
+    AmygdalaStateCheckpoint, CycleId, Event, NapEnd, NapStart, Payload, SleepCycleEnd,
+    SleepCycleStart, SleepStatus, ThreadId, TraceWriter, event::Clock,
 };
-use tracing::warn;
+use tracing::{info, warn};
+
+use crate::sleep;
 
 use crate::config::{Config, OrchestratorError};
 use crate::cycle::{CycleCtx, run_cycle};
@@ -135,7 +137,7 @@ pub(crate) async fn run_nap<P, E, A, H>(
 where
     P: Planner + ?Sized,
     E: ?Sized,
-    A: ?Sized,
+    A: AmygdalaTrunk + ?Sized,
 {
     let cycle_id = CycleId::new();
     let start = Event::new(
@@ -206,17 +208,21 @@ where
         });
     }
 
+    persist_checkpoint(ctx, cycle_id).await;
+
     Ok(())
 }
 
-/// Minimal sleep: emit `SleepCycleStart` / `SleepCycleEnd`. The actual
-/// reflection + training pipeline runs out-of-process and reads the
-/// trace; this is just the trace marker.
+/// Sleep cycle: emit `SleepCycleStart`, run the offline pipeline
+/// (reflection → training stub → SHY decay), emit `SleepCycleEnd`,
+/// stamp `last_sleep`. The pipeline body lives in [`crate::sleep`];
+/// this function is just the lifecycle bracket.
 async fn run_sleep<P, E, A, H>(ctx: &mut PumpCtx<'_, P, E, A, H>) -> Result<(), OrchestratorError>
 where
-    P: ?Sized,
+    P: Planner + ?Sized,
     E: ?Sized,
-    A: ?Sized,
+    A: AmygdalaTrunk + ?Sized,
+    H: Hippocampus,
 {
     let cycle_id = CycleId::new();
     let start = Event::new(
@@ -230,9 +236,45 @@ where
         }),
     );
     ctx.trace.write(start).await?;
+    ctx.trace.fsync().await?;
 
+    // The cycle's transition: from this point on neuromod state can be
+    // wiped. Doing it before the offline pipeline keeps the sleep run
+    // from competing with stale wake state.
     ctx.wm.nap_clear();
     ctx.bus.reset_to_baseline();
+
+    let judge = PlannerAsJudge(ctx.planner);
+    let mut sleep_ctx = sleep::SleepCtx {
+        naomi_id: ctx.config.naomi_id,
+        data_dir: &ctx.config.data_dir,
+        clock: ctx.clock,
+        trace: ctx.trace,
+        judge: &judge,
+        hippo: ctx.hippo,
+        tunables: &ctx.config.tunables,
+        thread_id: ctx.thread_id,
+        cycle_id,
+    };
+
+    let status = match sleep::run(&mut sleep_ctx).await {
+        Ok(stats) => {
+            info!(
+                batches = stats.batches,
+                outcome_labels = stats.outcome_labels,
+                preferences = stats.preferences,
+                training_jobs = stats.training_jobs,
+                episodes_decayed = stats.episodes_decayed,
+                episodes_reinforced = stats.episodes_reinforced,
+                "sleep cycle complete",
+            );
+            SleepStatus::Ok
+        }
+        Err(err) => {
+            warn!(error = %err, "sleep cycle failed; emitting Crashed status");
+            SleepStatus::Crashed
+        }
+    };
 
     let end = Event::new(
         ctx.clock,
@@ -240,18 +282,64 @@ where
         None,
         ctx.thread_id,
         Payload::SleepCycleEnd(SleepCycleEnd {
-            status: SleepStatus::Ok,
+            status,
             checkpoint_ref: String::new(),
         }),
     );
     ctx.trace.write(end).await?;
     ctx.trace.fsync().await?;
 
-    // Stamp the last-sleep clock so the ClockSensor's heartbeat reports
-    // `since_last_sleep_s` from now on, not from process start.
+    persist_checkpoint(ctx, cycle_id).await;
+
     *ctx.last_sleep.lock().await = Some(Instant::now());
 
     Ok(())
+}
+
+/// Snapshot the amygdala trunk's hidden state to disk and emit an
+/// `AmygdalaStateCheckpoint` event pointing at it. Best-effort: a failure
+/// to checkpoint must not fail the surrounding nap or sleep — the next
+/// nap/sleep will try again. Restart-recovery picks the latest
+/// checkpoint blob the trace successfully recorded.
+async fn persist_checkpoint<P, E, A, H>(ctx: &PumpCtx<'_, P, E, A, H>, cycle_id: CycleId)
+where
+    P: ?Sized,
+    E: ?Sized,
+    A: AmygdalaTrunk + ?Sized,
+{
+    let blob = match ctx.amygdala.checkpoint(ctx.config.naomi_id, ctx.session).await {
+        Ok(b) => b,
+        Err(e) => {
+            warn!(error = %e, "amygdala checkpoint failed; continuing without snapshot");
+            return;
+        }
+    };
+
+    let dir = ctx.config.data_dir.join("checkpoints");
+    if let Err(e) = tokio::fs::create_dir_all(&dir).await {
+        warn!(error = %e, dir = %dir.display(), "checkpoint dir create failed; skipping");
+        return;
+    }
+    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S");
+    let path = dir.join(format!("{stamp}-{}.bin", ctx.session));
+
+    if let Err(e) = tokio::fs::write(&path, &blob).await {
+        warn!(error = %e, path = %path.display(), "checkpoint write failed; skipping");
+        return;
+    }
+
+    let ev = Event::new(
+        ctx.clock,
+        cycle_id,
+        None,
+        ctx.thread_id,
+        Payload::AmygdalaStateCheckpoint(AmygdalaStateCheckpoint {
+            state_blob_ref: path.display().to_string(),
+        }),
+    );
+    if let Err(e) = ctx.trace.write(ev).await {
+        warn!(error = %e, "checkpoint trace write failed; checkpoint blob is on disk but unrecorded");
+    }
 }
 
 #[cfg(test)]

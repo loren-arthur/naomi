@@ -4,10 +4,11 @@
 naomi-data/
 naomi-data-*/
 
-# Python venvs and caches
+# Python venvs / caches / build artifacts
 **/.venv/
 **/__pycache__/
 *.pyc
+*.egg-info/
 
 # Editor / OS
 .DS_Store
