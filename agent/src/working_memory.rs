@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 
-use naomi_trace::{Action, Observation, Plan, Step};
+use naomi_trace::{Action, AmygdalaSignal, Observation, Plan, Step};
 
 #[derive(Clone, Debug)]
 pub struct Conversation {
@@ -43,6 +43,16 @@ pub struct WorkingMemory {
     pub retrieved: Vec<RetrievedSlot>,
     pub conversation: Conversation,
     pub recent_outcomes_cap: usize,
+    /// Previous cycle's input-readout signal, used to compute Δvalence
+    /// and Δarousal for episode-boundary detection. Survives nap clears
+    /// — boundary detection should track salience inflections across
+    /// task resets, not reset along with them. Not rendered to the
+    /// planner; this is orchestrator-only state.
+    pub last_input_signal: Option<AmygdalaSignal>,
+    /// Cycles seen since startup. Used to gate boundary detection
+    /// behind a warmup window. Survives nap clears for the same reason
+    /// as `last_input_signal`.
+    pub cycles_seen: u32,
 }
 
 impl Default for WorkingMemory {
@@ -58,6 +68,8 @@ impl Default for WorkingMemory {
                 max_turns: 32,
             },
             recent_outcomes_cap: 8,
+            last_input_signal: None,
+            cycles_seen: 0,
         }
     }
 }

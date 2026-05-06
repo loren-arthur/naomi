@@ -10,6 +10,9 @@ naomi-data-*/
 *.pyc
 *.egg-info/
 
+# Unsloth's per-run JIT cache; regenerated on demand and noisy in diffs.
+**/unsloth_compiled_cache/
+
 # Editor / OS
 .DS_Store
 .idea/

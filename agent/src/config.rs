@@ -7,6 +7,7 @@ use thiserror::Error;
 use naomi_inference::{InferenceError, NaomiId};
 
 use crate::prompts::Prompts;
+use crate::sleep::training::TrainingMode;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -24,6 +25,10 @@ pub struct Config {
     /// from `data_dir/prompts/<key>.txt` at startup. Each prompt is one
     /// file so a future `edit_prompt` tool can target one at a time.
     pub prompts: Prompts,
+    /// How sleep-time training dispatches. Defaults to `Marker` (emit
+    /// trace markers, no subprocess). Flip to `Subprocess` to wire the
+    /// `naomi-trainer` Python sidecar.
+    pub training_mode: TrainingMode,
 }
 
 /// The numerical knobs the cycle reads. Defaults are starting guesses; see
@@ -73,6 +78,54 @@ pub struct Tunables {
     pub shy_reinforce_bump: f32,
     /// SHY: threshold on `|GoalProgress|` for the reinforcement bump above.
     pub shy_reinforce_threshold: f32,
+
+    // -- Nap consolidation (revision #1) ------------------------------------
+    /// Master switch for the nap-time write-side consolidation pass. When
+    /// off, nap retains its prior summary-then-clear behavior.
+    pub nap_consolidation_enabled: bool,
+    /// How many of the most-recent same-thread episodes the consolidation
+    /// pass shows the planner per nap. Bounded to keep nap latency low.
+    pub nap_consolidation_neighbor_k: usize,
+    /// Token budget for the consolidation prompt + response. Keeps a
+    /// pathological planner reply from stretching the nap.
+    pub nap_consolidation_max_tokens: u32,
+
+    // -- Episode boundaries (revision #2) -----------------------------------
+    /// `|Δvalence|` between this and the previous cycle's input readout
+    /// above which a `BoundaryKind::HardValence` fires.
+    pub valence_boundary_delta: f32,
+    /// Crossing this `arousal` threshold upward fires a
+    /// `BoundaryKind::HardArousal`.
+    pub arousal_boundary_high: f32,
+    /// `|Δvalence| + Δarousal` below this floor (in absolute value) marks
+    /// the cycle as a `BoundaryKind::SoftCoalesce` candidate.
+    pub episode_coalesce_floor: f32,
+    /// Cycles before boundary detection is trusted; under warmup every
+    /// cycle is `BoundaryKind::Warmup`.
+    pub boundary_warmup_cycles: u32,
+
+    // -- Graph-aware retrieval (revision #4) --------------------------------
+    /// PPR damping factor (`α` in PageRank). Higher = stay closer to
+    /// the seed nodes; lower = explore further.
+    pub ppr_damping: f32,
+    /// Maximum hops the bounded PPR is allowed to walk from seed entities.
+    pub ppr_hops: u32,
+    /// RRF rank-fusion constant. Larger = flatter contribution from
+    /// later-ranked items in each channel.
+    pub rrf_k: u32,
+    /// Top-K episodes pulled from the graph channel before fusion.
+    pub graph_channel_topk: usize,
+
+    // -- Training eligibility (revision #5) ---------------------------------
+    /// `|GoalProgress|` floor for an outcome label to be considered
+    /// training-eligible.
+    pub rpe_train_floor: f32,
+    /// `|wake_amygdala_valence|` floor for the cycle to clear the
+    /// salience half of the eligibility AND.
+    pub valence_train_floor: f32,
+    /// Cycles before the amygdala valence head is trusted enough for the
+    /// cross-check (#3) to influence DPO weighting and prompt feedback.
+    pub amygdala_warmup_cycles: u32,
 }
 
 impl Default for Tunables {
@@ -93,6 +146,24 @@ impl Default for Tunables {
             shy_hippo_decay: 0.95,
             shy_reinforce_bump: 0.1,
             shy_reinforce_threshold: 0.5,
+
+            nap_consolidation_enabled: true,
+            nap_consolidation_neighbor_k: 6,
+            nap_consolidation_max_tokens: 1024,
+
+            valence_boundary_delta: 0.4,
+            arousal_boundary_high: 0.7,
+            episode_coalesce_floor: 0.1,
+            boundary_warmup_cycles: 32,
+
+            ppr_damping: 0.85,
+            ppr_hops: 2,
+            rrf_k: 60,
+            graph_channel_topk: 10,
+
+            rpe_train_floor: 0.3,
+            valence_train_floor: 0.3,
+            amygdala_warmup_cycles: 64,
         }
     }
 }

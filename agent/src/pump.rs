@@ -23,9 +23,11 @@ use naomi_inference::{
     PlannerAsJudge, SamplingConfig, SessionId,
 };
 use naomi_trace::{
-    AmygdalaStateCheckpoint, CycleId, Event, NapEnd, NapStart, Payload, SleepCycleEnd,
-    SleepCycleStart, SleepStatus, ThreadId, TraceWriter, event::Clock,
+    AmygdalaStateCheckpoint, CycleId, EntityRef, EpisodeId, Event, HippoConsolidation, NapEnd,
+    NapStart, Payload, RelationRef, SleepCycleEnd, SleepCycleStart, SleepStatus, ThreadId,
+    TraceWriter, event::Clock,
 };
+use serde::Deserialize;
 use tracing::{info, warn};
 
 use crate::sleep;
@@ -63,6 +65,10 @@ pub struct PumpCtx<'a, P: ?Sized, E: ?Sized, A: ?Sized, H> {
     pub last_sleep: Arc<TokioMutex<Option<Instant>>>,
     /// Optional sink for TUI debug-pane events. `None` outside `--tui`.
     pub tui_bus: Option<Arc<TuiBus>>,
+    /// Optional supervisor for the planner / amygdala child processes.
+    /// `Some(...)` enables VRAM-management behavior at sleep
+    /// (planner paused before training, resumed after).
+    pub supervisor: Option<&'a mut crate::supervisor::Supervisor>,
 }
 
 pub async fn run_pump<P, E, A, H>(ctx: &mut PumpCtx<'_, P, E, A, H>) -> Result<(), OrchestratorError>
@@ -131,13 +137,14 @@ where
 ///
 /// Continuity is best-effort: if the planner call fails the nap still
 /// completes, just with an empty summary and no re-seed turn.
-pub(crate) async fn run_nap<P, E, A, H>(
+pub async fn run_nap<P, E, A, H>(
     ctx: &mut PumpCtx<'_, P, E, A, H>,
 ) -> Result<(), OrchestratorError>
 where
     P: Planner + ?Sized,
     E: ?Sized,
     A: AmygdalaTrunk + ?Sized,
+    H: Hippocampus,
 {
     let cycle_id = CycleId::new();
     let start = Event::new(
@@ -196,6 +203,15 @@ where
     ctx.trace.write(end).await?;
     ctx.trace.fsync().await?;
 
+    // Write-time consolidation pass over the just-completed task's
+    // episodes. Best-effort: failure here drops to a warning and the
+    // nap proceeds with the bare reset.
+    if ctx.config.tunables.nap_consolidation_enabled {
+        if let Err(err) = consolidate_recent_thread(ctx, cycle_id).await {
+            warn!(error = %err, "nap consolidation failed; continuing with bare reset");
+        }
+    }
+
     ctx.wm.nap_clear();
     ctx.bus.reset_to_baseline();
 
@@ -211,6 +227,247 @@ where
     persist_checkpoint(ctx, cycle_id).await;
 
     Ok(())
+}
+
+/// JSON shape the consolidation prompt asks the planner to return.
+/// One refined entry per episode the prompt presented; entries that
+/// don't match an episode_id we know are dropped on parse.
+#[derive(Debug, Deserialize)]
+struct ConsolidationOutput {
+    #[serde(default)]
+    episodes: Vec<ConsolidatedEpisode>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ConsolidatedEpisode {
+    /// String form of the episode UUID, copied verbatim from the prompt.
+    episode_id: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    entities: Vec<ConsolidatedEntity>,
+    #[serde(default)]
+    relations: Vec<ConsolidatedRelation>,
+    #[serde(default)]
+    redundant_alias_of: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ConsolidatedEntity {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    surface: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ConsolidatedRelation {
+    #[serde(default)]
+    src: String,
+    #[serde(default)]
+    dst: String,
+    #[serde(default)]
+    kind: String,
+}
+
+const CONSOLIDATION_SYSTEM: &str = "You are Naomi, taking a nap. Re-read the just-completed \
+task's episodes with the benefit of knowing how they ended. Refine each episode's summary, \
+extract tags, and identify entities and relations. Output JSON only — one entry per episode \
+listed in the prompt. Use the exact episode_id strings from the prompt verbatim.";
+
+/// Pull the recent thread's episodes from the hippocampus, ask the
+/// planner for refined summaries + tags + entities + relations, write
+/// `HippoConsolidation` events, and update the in-memory index.
+async fn consolidate_recent_thread<P, E, A, H>(
+    ctx: &mut PumpCtx<'_, P, E, A, H>,
+    cycle_id: CycleId,
+) -> Result<(), OrchestratorError>
+where
+    P: Planner + ?Sized,
+    E: ?Sized,
+    A: ?Sized,
+    H: Hippocampus,
+{
+    let n = ctx.config.tunables.nap_consolidation_neighbor_k;
+    if n == 0 {
+        return Ok(());
+    }
+    let recent = ctx
+        .hippo
+        .recent_for_thread(ctx.thread_id, n)
+        .await
+        .map_err(|e| OrchestratorError::Hippocampus(e.to_string()))?;
+    if recent.is_empty() {
+        return Ok(());
+    }
+
+    let prompt = render_consolidation_prompt(&recent);
+    let req = ChatCompletionRequest {
+        naomi_id: ctx.config.naomi_id,
+        adapter_id: None,
+        system: ctx
+            .config
+            .prompts
+            .get_or("nap_consolidation", CONSOLIDATION_SYSTEM)
+            .to_string(),
+        messages: vec![ChatMessage {
+            role: ChatRole::User,
+            content: prompt,
+        }],
+        response_schema: None,
+        sampling: SamplingConfig {
+            temperature: 0.2,
+            top_p: 0.9,
+            max_tokens: ctx.config.tunables.nap_consolidation_max_tokens,
+            stop: Vec::new(),
+        },
+    };
+    let resp = ctx.planner.propose(req).await?;
+    let parsed = match parse_consolidation(&resp.text) {
+        Some(p) => p,
+        None => {
+            warn!("nap consolidation response did not parse as JSON; skipping");
+            return Ok(());
+        }
+    };
+
+    // Build a quick lookup so we drop entries that don't match a real
+    // episode id (LMs hallucinate ids).
+    let valid_ids: std::collections::HashMap<String, EpisodeId> = recent
+        .iter()
+        .map(|ep| (ep.episode_id.to_string(), ep.episode_id))
+        .collect();
+
+    let mut applied = 0usize;
+    for entry in parsed.episodes {
+        let Some(&episode_id) = valid_ids.get(entry.episode_id.trim()) else {
+            warn!(id = %entry.episode_id, "consolidation referenced unknown episode_id; dropping");
+            continue;
+        };
+        let entities: Vec<EntityRef> = entry
+            .entities
+            .into_iter()
+            .filter(|e| !e.id.trim().is_empty())
+            .map(|e| EntityRef {
+                id: e.id.trim().to_string(),
+                kind: e.kind,
+                surface: e.surface,
+            })
+            .collect();
+        let relations: Vec<RelationRef> = entry
+            .relations
+            .into_iter()
+            .filter(|r| !r.src.trim().is_empty() && !r.dst.trim().is_empty())
+            .map(|r| RelationRef {
+                src: r.src.trim().to_string(),
+                dst: r.dst.trim().to_string(),
+                kind: r.kind,
+            })
+            .collect();
+        let alias = entry
+            .redundant_alias_of
+            .as_deref()
+            .and_then(|s| valid_ids.get(s.trim()).copied());
+
+        // Update the in-memory index so retrieval immediately benefits.
+        let _ = ctx
+            .hippo
+            .update_summary_and_tags(
+                episode_id,
+                entry.summary.clone(),
+                entry.tags.clone(),
+                entities.clone(),
+                relations.clone(),
+            )
+            .await
+            .map_err(|e| OrchestratorError::Hippocampus(e.to_string()))?;
+
+        // Append the back-fill annotation to the trace.
+        let ev = Event::new(
+            ctx.clock,
+            cycle_id,
+            None,
+            ctx.thread_id,
+            Payload::HippoConsolidation(HippoConsolidation {
+                episode_id,
+                summary_text: entry.summary,
+                tags: entry.tags,
+                entities,
+                relations,
+                redundant_alias_of: alias,
+            }),
+        );
+        ctx.trace.write(ev).await?;
+        applied += 1;
+    }
+    ctx.trace.fsync().await?;
+    info!(applied = applied, "nap consolidation complete");
+    Ok(())
+}
+
+fn render_consolidation_prompt(episodes: &[crate::hippocampus::HippoEpisode]) -> String {
+    let mut s = String::new();
+    s.push_str("# Episodes from the just-completed task\n\n");
+    s.push_str("For each episode below, return a refined summary, useful tags, the entities \
+        mentioned, and any relations between them. Mark `redundant_alias_of: <episode_id>` if \
+        the episode is substantively a duplicate of an earlier one in this list (otherwise omit \
+        the field).\n\n");
+    s.push_str("## Output format\n\n```json\n{\n  \"episodes\": [\n    {\n      \
+        \"episode_id\": \"<verbatim from below>\",\n      \"summary\": \"...\",\n      \
+        \"tags\": [\"...\"],\n      \"entities\": [{\"id\": \"slug\", \"kind\": \"person|place|project|concept\", \"surface\": \"as written\"}],\n      \
+        \"relations\": [{\"src\": \"slug\", \"dst\": \"slug\", \"kind\": \"...\"}],\n      \
+        \"redundant_alias_of\": null\n    }\n  ]\n}\n```\n\n");
+    s.push_str("## Episodes\n\n");
+    for (i, ep) in episodes.iter().enumerate() {
+        s.push_str(&format!(
+            "### Episode {i}\nepisode_id: {}\nprior summary: {}\n",
+            ep.episode_id, ep.summary_text,
+        ));
+        if !ep.tags.is_empty() {
+            s.push_str(&format!("prior tags: {}\n", ep.tags.join(", ")));
+        }
+        s.push('\n');
+    }
+    s
+}
+
+fn parse_consolidation(text: &str) -> Option<ConsolidationOutput> {
+    let body = extract_json_object(text)?;
+    serde_json::from_str(&body).ok()
+}
+
+/// Find the first balanced `{...}` block in `text`. Same shape as the
+/// helper in `sleep::reflection`; duplicated rather than re-exported to
+/// keep that module's surface area private.
+fn extract_json_object(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let start = bytes.iter().position(|&b| b == b'{')?;
+    let mut depth: usize = 0;
+    let mut in_str = false;
+    let mut escape = false;
+    for (i, &b) in bytes.iter().enumerate().skip(start) {
+        if escape {
+            escape = false;
+            continue;
+        }
+        match b {
+            b'\\' if in_str => escape = true,
+            b'"' => in_str = !in_str,
+            b'{' if !in_str => depth += 1,
+            b'}' if !in_str => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(text[start..=i].to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Sleep cycle: emit `SleepCycleStart`, run the offline pipeline
@@ -253,11 +510,13 @@ where
         judge: &judge,
         hippo: ctx.hippo,
         tunables: &ctx.config.tunables,
+        training_mode: ctx.config.training_mode.clone(),
+        supervisor: ctx.supervisor.as_deref_mut(),
         thread_id: ctx.thread_id,
         cycle_id,
     };
 
-    let status = match sleep::run(&mut sleep_ctx).await {
+    let (status, eligibility_ratio, mean_div) = match sleep::run(&mut sleep_ctx).await {
         Ok(stats) => {
             info!(
                 batches = stats.batches,
@@ -266,13 +525,19 @@ where
                 training_jobs = stats.training_jobs,
                 episodes_decayed = stats.episodes_decayed,
                 episodes_reinforced = stats.episodes_reinforced,
+                eligibility_ratio = ?stats.training_eligibility_ratio,
+                mean_abs_divergence = ?stats.mean_abs_judgment_divergence,
                 "sleep cycle complete",
             );
-            SleepStatus::Ok
+            (
+                SleepStatus::Ok,
+                stats.training_eligibility_ratio,
+                stats.mean_abs_judgment_divergence,
+            )
         }
         Err(err) => {
             warn!(error = %err, "sleep cycle failed; emitting Crashed status");
-            SleepStatus::Crashed
+            (SleepStatus::Crashed, None, None)
         }
     };
 
@@ -284,6 +549,8 @@ where
         Payload::SleepCycleEnd(SleepCycleEnd {
             status,
             checkpoint_ref: String::new(),
+            mean_abs_judgment_divergence: mean_div,
+            training_eligibility_ratio: eligibility_ratio,
         }),
     );
     ctx.trace.write(end).await?;
@@ -397,6 +664,7 @@ mod tests {
             embedder_model: String::new(),
             tunables: Default::default(),
             prompts: Prompts::new(),
+            training_mode: Default::default(),
         };
 
         let planner = StubPlanner::new();
@@ -435,6 +703,7 @@ mod tests {
             lifecycle: LifecycleHandle::new(),
             last_sleep: Arc::new(TokioMutex::new(None)),
             tui_bus: None,
+            supervisor: None,
         };
 
         run_nap(&mut ctx).await.expect("nap completes");

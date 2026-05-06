@@ -155,6 +155,35 @@ pub fn build_episodes(events: Vec<Event>) -> Vec<Episode> {
             }
         }
 
+        // Sleep/nap-only cycles aren't worth reflecting on — they have
+        // no wake-time decisions to evaluate. Skip them as candidate
+        // episodes. Wake cycles always include at least an Observation
+        // and CycleEnd; we additionally require some indicator of
+        // substantive activity (a planner proposal, plan commit,
+        // executor call, or amygdala readout) to filter out trivial
+        // clock-tick cycles too.
+        let is_lifecycle_only = evs.iter().any(|e| {
+            matches!(
+                e.payload,
+                Payload::SleepCycleStart(_)
+                    | Payload::SleepCycleEnd(_)
+                    | Payload::NapStart(_)
+                    | Payload::NapEnd(_)
+            )
+        });
+        let has_substance = evs.iter().any(|e| {
+            matches!(
+                e.payload,
+                Payload::PlanCommit(_)
+                    | Payload::PlannerProposal(_)
+                    | Payload::ExecutorCall(_)
+                    | Payload::AmygdalaReadout(_)
+            )
+        });
+        if is_lifecycle_only || !has_substance {
+            continue;
+        }
+
         episodes.push(Episode {
             cycle_id: cid,
             started_at,
@@ -256,34 +285,41 @@ pub fn sample(episodes: Vec<Episode>, cfg: SamplerConfig) -> Vec<Batch> {
             .then(b.started_at.cmp(&a.started_at))
     });
 
+    // Track only primaries — a cycle can appear as primary in one batch
+    // and as context in another. That's fine: the judge sees it labeled
+    // distinctly.
     let mut batches = Vec::new();
-    let mut used: std::collections::HashSet<CycleId> = std::collections::HashSet::new();
+    let mut primaried: std::collections::HashSet<CycleId> = std::collections::HashSet::new();
 
     for primary in eligible {
         if batches.len() >= cfg.batch_cap {
             break;
         }
-        if used.contains(&primary.cycle_id) {
+        if primaried.contains(&primary.cycle_id) {
             continue;
         }
 
-        let mut primaries = Vec::with_capacity(cfg.batch_size_primary);
-        primaries.push(primary.clone());
-        used.insert(primary.cycle_id);
+        let primaries = vec![primary.clone()];
+        primaried.insert(primary.cycle_id);
 
-        let context: Vec<Episode> = by_cycle
+        // Context: nearest neighbours in time among non-primary cycles.
+        // Order by absolute distance to the primary's start so the judge
+        // sees a temporally coherent window rather than top-priority
+        // outliers from other parts of history.
+        let primary_t = primary.started_at;
+        let mut candidates: Vec<&Episode> = by_cycle
             .values()
             .filter(|ep| {
-                !used.contains(&ep.cycle_id) && ep.replay_priority >= cfg.replay_priority_floor
+                ep.cycle_id != primary.cycle_id
+                    && ep.replay_priority >= cfg.replay_priority_floor
             })
-            .cloned()
-            .collect::<Vec<_>>()
+            .collect();
+        candidates.sort_by_key(|ep| (ep.started_at - primary_t).num_milliseconds().abs());
+        let context: Vec<Episode> = candidates
             .into_iter()
             .take(cfg.batch_size_context)
+            .cloned()
             .collect();
-        for ep in &context {
-            used.insert(ep.cycle_id);
-        }
 
         let hindsight: Vec<Vec<Episode>> = primaries
             .iter()
@@ -315,7 +351,8 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
     use naomi_trace::{
-        CycleEnd, EpisodeId, Event, HippoWrite, Observation, Payload, Sensitivity, TerminalStatus,
+        AmygdalaReadout, AmygdalaReadoutKind, AmygdalaSignal, CycleEnd, EpisodeId, Event,
+        HippoWrite, Observation, Payload, Sensitivity, TerminalStatus,
     };
     use serde_json::json;
 
@@ -341,10 +378,32 @@ mod tests {
                 sensitivity: Sensitivity::Public,
             }),
         };
-        let hw = Event {
+        // Real wake cycles always include an AmygdalaReadout; without
+        // one the cycle is filtered out as a non-substantive heartbeat.
+        let readout = Event {
             event_id: EventId::new(),
             schema_version: 1,
             timestamp_mono_ns: (secs as u64 * 1_000_000_000) + 1,
+            timestamp_wall: ts(secs),
+            cycle_id: cycle,
+            parent_id: Some(obs.event_id),
+            thread_id: None,
+            payload: Payload::AmygdalaReadout(AmygdalaReadout {
+                readout_kind: AmygdalaReadoutKind::Input,
+                signal: AmygdalaSignal {
+                    valence: 0.0,
+                    arousal: 0.0,
+                    novelty: 0.0,
+                    interrupt_strength: 0.0,
+                },
+                rnd_loss: 0.0,
+                state_hash: "stub".into(),
+            }),
+        };
+        let hw = Event {
+            event_id: EventId::new(),
+            schema_version: 1,
+            timestamp_mono_ns: (secs as u64 * 1_000_000_000) + 2,
             timestamp_wall: ts(secs),
             cycle_id: cycle,
             parent_id: Some(obs.event_id),
@@ -357,12 +416,14 @@ mod tests {
                 thread_id: None,
                 replay_priority: priority,
                 bulk_ingested: false,
+                entities: vec![],
+                relations: vec![],
             }),
         };
         let end = Event {
             event_id: EventId::new(),
             schema_version: 1,
-            timestamp_mono_ns: (secs as u64 * 1_000_000_000) + 2,
+            timestamp_mono_ns: (secs as u64 * 1_000_000_000) + 3,
             timestamp_wall: ts(secs),
             cycle_id: cycle,
             parent_id: Some(obs.event_id),
@@ -371,7 +432,7 @@ mod tests {
                 terminal_status: TerminalStatus::Ok,
             }),
         };
-        vec![obs, hw, end]
+        vec![obs, readout, hw, end]
     }
 
     #[test]

@@ -234,7 +234,10 @@ impl RecoveryState {
             | Payload::Reflection(_)
             | Payload::OutcomeLabel(_)
             | Payload::PlannerPreference(_)
-            | Payload::TrainingRun(_) => {}
+            | Payload::TrainingRun(_)
+            | Payload::HippoConsolidation(_)
+            | Payload::EpisodeBoundary(_)
+            | Payload::JudgmentDivergence(_) => {}
         }
     }
 

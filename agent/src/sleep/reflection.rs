@@ -16,9 +16,10 @@ use naomi_inference::{
     ChatCompletionRequest, ChatMessage, ChatRole, NaomiId, ReflectionJudge, SamplingConfig,
 };
 use naomi_trace::{
-    CycleId, Event, EventId, OutcomeLabel as OutcomeLabelEvent, OutcomeLabelKind, Payload,
-    PlannerPreference as PlannerPreferenceEvent, Reflection as ReflectionEvent, ThreadId,
-    TraceWriter, event::Clock,
+    AmygdalaReadout, AmygdalaReadoutKind, CycleId, Event, EventId,
+    JudgmentDivergence as JudgmentDivergenceEvent, OutcomeLabel as OutcomeLabelEvent,
+    OutcomeLabelKind, Payload, PlannerPreference as PlannerPreferenceEvent,
+    Reflection as ReflectionEvent, ThreadId, TraceWriter, event::Clock,
 };
 use serde::Deserialize;
 use thiserror::Error;
@@ -42,6 +43,32 @@ pub struct ReflectionStats {
     pub batches: usize,
     pub outcome_labels: usize,
     pub preferences: usize,
+    /// Subset of `outcome_labels` that cleared the training-eligibility
+    /// floor (revision #5).
+    pub training_eligible_labels: usize,
+    /// Number of `JudgmentDivergence` events emitted (revision #3).
+    pub judgment_divergences: usize,
+    /// Sum of `|divergence|` across all emitted divergence events;
+    /// the mean is `judgment_divergence_abs_sum / judgment_divergences`.
+    pub judgment_divergence_abs_sum: f32,
+}
+
+impl ReflectionStats {
+    pub fn eligibility_ratio(&self) -> Option<f32> {
+        if self.outcome_labels == 0 {
+            None
+        } else {
+            Some(self.training_eligible_labels as f32 / self.outcome_labels as f32)
+        }
+    }
+
+    pub fn mean_abs_divergence(&self) -> Option<f32> {
+        if self.judgment_divergences == 0 {
+            None
+        } else {
+            Some(self.judgment_divergence_abs_sum / self.judgment_divergences as f32)
+        }
+    }
 }
 
 /// JSON shape returned by the reflection prompt. Matches the prompt's
@@ -85,6 +112,12 @@ pub struct Reflector<'a, J: ?Sized> {
     pub trace: &'a TraceWriter,
     pub judge: &'a J,
     pub thread_id: Option<ThreadId>,
+    /// Floor on `|GoalProgress|` for a label to clear the RPE half of
+    /// the training-eligibility AND rule (revision #5).
+    pub rpe_train_floor: f32,
+    /// Floor on `|wake amygdala valence|` for a cycle to clear the
+    /// salience half of the AND rule.
+    pub valence_train_floor: f32,
 }
 
 impl<'a, J> Reflector<'a, J>
@@ -106,6 +139,10 @@ where
         stats: &mut ReflectionStats,
     ) -> Result<(), ReflectionError> {
         let prompt = render_prompt(batch);
+        // We instruct the judge to emit JSON in the prompt body and parse
+        // it ourselves; not all backends (e.g. llama.cpp's OpenAI-compat
+        // server) accept the `json_schema` response_format. The schema
+        // function is kept for future backends that do.
         let req = ChatCompletionRequest {
             naomi_id: self.naomi_id,
             adapter_id: None,
@@ -114,7 +151,7 @@ where
                 role: ChatRole::User,
                 content: prompt,
             }],
-            response_schema: Some(response_schema()),
+            response_schema: None,
             sampling: SamplingConfig {
                 temperature: 0.2,
                 top_p: 0.9,
@@ -128,6 +165,8 @@ where
 
         let primary_cycles: Vec<CycleId> = batch.primaries.iter().map(|p| p.cycle_id).collect();
         let valid_event_ids = collect_event_ids(batch);
+        let event_index = collect_event_index(batch);
+        let cycle_max_abs_valence = collect_cycle_max_abs_valence(batch);
 
         // Sleep cycle id for these reflection events. We mint a fresh
         // cycle id per batch so the reflection events for one primary
@@ -159,7 +198,16 @@ where
                 warn!(kind = %label.label_kind, "unknown label kind; dropping");
                 continue;
             };
-            let ev = Event::new(
+
+            let target_event = event_index.get(&target).copied();
+            let training_eligible = self.compute_eligibility(
+                kind,
+                label.value,
+                target_event,
+                &cycle_max_abs_valence,
+            );
+
+            let label_event = Event::new(
                 self.clock,
                 sleep_cycle,
                 Some(reflection_id),
@@ -169,10 +217,46 @@ where
                     label_kind: kind,
                     value: label.value,
                     rationale: label.rationale,
+                    training_eligible,
                 }),
             );
-            self.trace.write(ev).await?;
+            let label_event_id = label_event.event_id;
+            self.trace.write(label_event).await?;
             stats.outcome_labels += 1;
+            if training_eligible {
+                stats.training_eligible_labels += 1;
+            }
+
+            // Cross-check (revision #3): emit `JudgmentDivergence` when
+            // a Valence label targets an `AmygdalaReadout` event we can
+            // pair with. Other label kinds either do not have a wake
+            // counterpart on the readout (GoalProgress targets plan
+            // events) or are themselves the predictor's training
+            // signal.
+            if matches!(kind, OutcomeLabelKind::Valence) {
+                if let Some(target_ev) = target_event {
+                    if let Payload::AmygdalaReadout(readout) = &target_ev.payload {
+                        let wake = readout.signal.valence;
+                        let divergence = label.value - wake;
+                        let div_event = Event::new(
+                            self.clock,
+                            sleep_cycle,
+                            Some(reflection_id),
+                            self.thread_id,
+                            Payload::JudgmentDivergence(JudgmentDivergenceEvent {
+                                subject_event_id: target,
+                                label_event_id,
+                                wake_value: wake,
+                                hindsight_value: label.value,
+                                divergence,
+                            }),
+                        );
+                        self.trace.write(div_event).await?;
+                        stats.judgment_divergences += 1;
+                        stats.judgment_divergence_abs_sum += divergence.abs();
+                    }
+                }
+            }
         }
 
         for pref in parsed.preferences {
@@ -201,6 +285,97 @@ where
 
         Ok(())
     }
+}
+
+impl<'a, J> Reflector<'a, J>
+where
+    J: ReflectionJudge + ?Sized,
+{
+    /// Apply the AND rule from revision #5: a label is training-eligible
+    /// when both its hindsight value and the wake-time amygdala salience
+    /// for its cycle clear their respective floors. Behavior depends on
+    /// label kind:
+    ///
+    /// - `GoalProgress`: `|value| > rpe_train_floor` AND
+    ///   `max |valence| in the labeled event's cycle > valence_train_floor`.
+    /// - `Valence`/`Arousal`/`Novelty`/`InterruptShouldHaveBeen`:
+    ///   `|value| > valence_train_floor` (these labels train the
+    ///   amygdala directly; the salience signal *is* the value).
+    fn compute_eligibility(
+        &self,
+        kind: OutcomeLabelKind,
+        value: f32,
+        target_event: Option<&Event>,
+        cycle_max_abs_valence: &HashMap<CycleId, f32>,
+    ) -> bool {
+        match kind {
+            OutcomeLabelKind::GoalProgress => {
+                if value.abs() < self.rpe_train_floor {
+                    return false;
+                }
+                let Some(ev) = target_event else { return false };
+                let salience = cycle_max_abs_valence
+                    .get(&ev.cycle_id)
+                    .copied()
+                    .unwrap_or(0.0);
+                salience > self.valence_train_floor
+            }
+            OutcomeLabelKind::Valence
+            | OutcomeLabelKind::Arousal
+            | OutcomeLabelKind::Novelty
+            | OutcomeLabelKind::InterruptShouldHaveBeen => {
+                value.abs() > self.valence_train_floor
+            }
+        }
+    }
+}
+
+/// Build a `EventId -> &Event` index over everything in the batch.
+/// Used by the eligibility / divergence pass to look up the targeted
+/// event without walking the batch each time.
+fn collect_event_index(batch: &Batch) -> HashMap<EventId, &Event> {
+    let mut out = HashMap::new();
+    for ep in batch
+        .primaries
+        .iter()
+        .chain(batch.context.iter())
+        .chain(batch.hindsight.iter().flatten())
+    {
+        for ev in &ep.events {
+            out.insert(ev.event_id, ev);
+        }
+    }
+    out
+}
+
+/// Collect the maximum `|valence|` from `AmygdalaReadout` events per
+/// cycle in the batch. Used by `compute_eligibility` to decide whether
+/// a `GoalProgress` label clears the amygdala salience half of the AND
+/// rule.
+fn collect_cycle_max_abs_valence(batch: &Batch) -> HashMap<CycleId, f32> {
+    let mut out: HashMap<CycleId, f32> = HashMap::new();
+    for ep in batch
+        .primaries
+        .iter()
+        .chain(batch.context.iter())
+        .chain(batch.hindsight.iter().flatten())
+    {
+        for ev in &ep.events {
+            if let Payload::AmygdalaReadout(AmygdalaReadout {
+                readout_kind: AmygdalaReadoutKind::Input,
+                signal,
+                ..
+            }) = &ev.payload
+            {
+                let v = signal.valence.abs();
+                let entry = out.entry(ev.cycle_id).or_insert(0.0);
+                if v > *entry {
+                    *entry = v;
+                }
+            }
+        }
+    }
+    out
 }
 
 fn collect_event_ids(batch: &Batch) -> HashMap<String, EventId> {
@@ -249,16 +424,58 @@ fn parse_response(
         return serde_json::from_value(value.clone())
             .map_err(|e| ReflectionError::Parse(format!("structured: {e}")));
     }
-    // Backends that don't honor `response_schema` return JSON in `text`.
-    // Strip a ```json fence if present, then parse.
-    let trimmed = text.trim();
-    let body = trimmed
-        .strip_prefix("```json")
-        .or_else(|| trimmed.strip_prefix("```"))
-        .map(|s| s.trim())
-        .unwrap_or(trimmed);
-    let body = body.strip_suffix("```").map(|s| s.trim()).unwrap_or(body);
-    serde_json::from_str(body).map_err(|e| ReflectionError::Parse(format!("text: {e}")))
+    // Backends that don't honor `response_schema` (llama.cpp's
+    // OpenAI-compat server, plus models like Qwen3 that prefix output
+    // with `<think>...</think>` reasoning) return JSON inside arbitrary
+    // surrounding prose. Locate the outermost `{...}` block and parse
+    // that.
+    let body = extract_json_object(text).ok_or_else(|| {
+        ReflectionError::Parse(format!(
+            "no `{{...}}` JSON object in response: {}",
+            preview(text)
+        ))
+    })?;
+    serde_json::from_str(&body).map_err(|e| ReflectionError::Parse(format!("text: {e}")))
+}
+
+fn preview(s: &str) -> String {
+    let snippet: String = s.chars().take(160).collect();
+    if s.chars().count() > 160 {
+        format!("{snippet}…")
+    } else {
+        snippet
+    }
+}
+
+/// Find the first balanced `{...}` block in `text`. Tolerates
+/// reasoning prose, `<think>` tags, code fences, and trailing text
+/// after the JSON ends. Honors string boundaries so braces inside
+/// quoted strings don't throw off the depth count.
+fn extract_json_object(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let start = bytes.iter().position(|&b| b == b'{')?;
+    let mut depth: usize = 0;
+    let mut in_str = false;
+    let mut escape = false;
+    for (i, &b) in bytes.iter().enumerate().skip(start) {
+        if escape {
+            escape = false;
+            continue;
+        }
+        match b {
+            b'\\' if in_str => escape = true,
+            b'"' => in_str = !in_str,
+            b'{' if !in_str => depth += 1,
+            b'}' if !in_str => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(text[start..=i].to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 const REFLECTION_SYSTEM: &str = "You are Naomi, reviewing a past wake cycle of yours with full \
@@ -386,6 +603,9 @@ fn payload_kind(p: &Payload) -> &'static str {
         Payload::AmygdalaStateCheckpoint(_) => "AmygdalaStateCheckpoint",
         Payload::NapStart(_) => "NapStart",
         Payload::NapEnd(_) => "NapEnd",
+        Payload::HippoConsolidation(_) => "HippoConsolidation",
+        Payload::EpisodeBoundary(_) => "EpisodeBoundary",
+        Payload::JudgmentDivergence(_) => "JudgmentDivergence",
         Payload::SleepCycleStart(_) => "SleepCycleStart",
         Payload::Reflection(_) => "Reflection",
         Payload::OutcomeLabel(_) => "OutcomeLabel",

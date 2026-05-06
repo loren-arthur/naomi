@@ -102,6 +102,48 @@ def test_synthesize_sends_correct_request_body(httpx_mock):
     assert "max_tokens" in parsed
 
 
+def test_synthesize_strips_think_blocks(httpx_mock):
+    """Qwen3 emits <think>...</think> reasoning before the answer when
+    thinking mode is on. The personality file is a system prompt; the
+    internal monologue must NOT land in it.
+    """
+    raw = (
+        "<think>\nLet me look at the chart. Sun in Taurus suggests...\n"
+        "Putting it together: a quiet, grounded character.\n</think>\n\n"
+        + FAKE_PERSONALITY
+    )
+    httpx_mock.add_response(
+        url="http://planner.test/v1/chat/completions",
+        method="POST",
+        json=_planner_response(raw),
+    )
+    result = synthesize_personality(
+        chart_text=SAMPLE_CHART,
+        planner_url="http://planner.test",
+        planner_model="Qwen/Qwen3-14B",
+    )
+    assert result.text == FAKE_PERSONALITY
+    assert "<think>" not in result.text
+    assert "Let me look at the chart" not in result.text
+
+
+def test_synthesize_raises_when_only_a_think_block_was_returned(httpx_mock):
+    """If the model emitted ONLY a think block (truncated before the
+    answer), we should error rather than write empty content to disk.
+    """
+    httpx_mock.add_response(
+        url="http://planner.test/v1/chat/completions",
+        method="POST",
+        json=_planner_response("<think>thinking forever and ran out of tokens</think>"),
+    )
+    with pytest.raises(SynthesisError, match="empty"):
+        synthesize_personality(
+            chart_text=SAMPLE_CHART,
+            planner_url="http://planner.test",
+            planner_model="Qwen/Qwen3-14B",
+        )
+
+
 def test_synthesize_strips_whitespace(httpx_mock):
     httpx_mock.add_response(
         url="http://planner.test/v1/chat/completions",

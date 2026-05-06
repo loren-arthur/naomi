@@ -11,9 +11,10 @@ use naomi_inference::{
     Embedder, Planner, ReadoutKind, SamplingConfig, SessionId,
 };
 use naomi_trace::{
-    AmygdalaReadout, AmygdalaSignal, CycleEnd, CycleId, EpisodeId, Event, EventId, ExecutorCall,
-    ExecutorCallKind, ExecutorResult, HippoRetrieval, HippoWrite, Interrupt, NeuromodSnapshot,
-    Observation, Payload, PlanCommit, PlannerProposal, TerminalStatus, ThreadId, TraceWriter,
+    AmygdalaReadout, AmygdalaSignal, BoundaryKind, CycleEnd, CycleId, EpisodeBoundary, EpisodeId,
+    Event, EventId, ExecutorCall, ExecutorCallKind, ExecutorResult, HippoRetrieval, HippoWrite,
+    Interrupt, NeuromodSnapshot, Observation, Payload, PlanCommit, PlannerProposal,
+    TerminalStatus, ThreadId, TraceWriter,
     event::Clock,
 };
 
@@ -90,6 +91,13 @@ where
     // 4. Amygdala input readout
     let input_signal = readout(ctx, cycle_id, obs_event.event_id, ReadoutKind::Input).await?;
     ctx.bus.arousal = input_signal.arousal;
+
+    // 4b. Episode boundary classification — telemetry only in v1; the
+    //     boundary does not yet split or coalesce HippoWrite cadence.
+    //     Emitted before plan execution so a `HardArousal` boundary on
+    //     a scary observation lands in the trace next to the readout
+    //     that produced it.
+    emit_episode_boundary(ctx, cycle_id, obs_event.event_id, &input_signal).await?;
 
     let interrupt = input_signal.interrupt_strength > ctx.config.tunables.interrupt_threshold;
 
@@ -216,14 +224,14 @@ where
 
     let priority = (input_signal.valence.abs() + input_signal.novelty) / 2.0;
     let episode_id = EpisodeId::new();
-    let episode = HippoEpisode {
+    let episode = HippoEpisode::without_entities(
         episode_id,
-        summary_text: summary.clone(),
+        summary.clone(),
         embedding,
-        tags: Vec::new(),
-        thread_id: ctx.thread_id,
-        replay_priority: priority,
-    };
+        Vec::new(),
+        ctx.thread_id,
+        priority,
+    );
     ctx.hippo
         .write(episode)
         .await
@@ -241,9 +249,76 @@ where
             thread_id: ctx.thread_id,
             replay_priority: priority,
             bulk_ingested: false,
+            entities: Vec::new(),
+            relations: Vec::new(),
         }),
     )
     .await?;
+    Ok(())
+}
+
+/// Classify and emit an `EpisodeBoundary` event from this cycle's input
+/// readout against the previous cycle's. Telemetry only — `HippoWrite`
+/// cadence is unaffected; the boundary event records what we *would*
+/// have done once coalescing/splitting is wired up. Updates
+/// `wm.last_input_signal` and `wm.cycles_seen` as a side effect.
+async fn emit_episode_boundary<P, E, A, H>(
+    ctx: &mut CycleCtx<'_, P, E, A, H>,
+    cycle_id: CycleId,
+    parent: EventId,
+    current: &AmygdalaSignal,
+) -> Result<(), OrchestratorError>
+where
+    P: ?Sized,
+    E: ?Sized,
+    A: ?Sized,
+{
+    let warmup = ctx.config.tunables.boundary_warmup_cycles;
+    let cycles_seen = ctx.wm.cycles_seen;
+    let prev = ctx.wm.last_input_signal.clone();
+
+    let (kind, dvalence, darousal) = match prev {
+        None => (BoundaryKind::Warmup, 0.0_f32, 0.0_f32),
+        Some(_) if cycles_seen < warmup => (BoundaryKind::Warmup, 0.0_f32, 0.0_f32),
+        Some(prev) => {
+            let dv = current.valence - prev.valence;
+            let da = current.arousal - prev.arousal;
+            let t = &ctx.config.tunables;
+            let kind = if dv.abs() >= t.valence_boundary_delta {
+                BoundaryKind::HardValence
+            } else if current.arousal >= t.arousal_boundary_high
+                && prev.arousal < t.arousal_boundary_high
+            {
+                BoundaryKind::HardArousal
+            } else if (dv.abs() + da.abs()) <= t.episode_coalesce_floor {
+                BoundaryKind::SoftCoalesce
+            } else {
+                // Between coalesce floor and hard-boundary thresholds —
+                // not a boundary by either rule. Surface as
+                // SoftCoalesce so the variant stays meaningful; we will
+                // not act on it until coalescing is wired up.
+                BoundaryKind::SoftCoalesce
+            };
+            (kind, dv, da)
+        }
+    };
+
+    write_payload(
+        ctx,
+        cycle_id,
+        Some(parent),
+        Payload::EpisodeBoundary(EpisodeBoundary {
+            kind,
+            delta_valence: dvalence,
+            delta_arousal: darousal,
+            current_valence: current.valence,
+            current_arousal: current.arousal,
+        }),
+    )
+    .await?;
+
+    ctx.wm.last_input_signal = Some(current.clone());
+    ctx.wm.cycles_seen = ctx.wm.cycles_seen.saturating_add(1);
     Ok(())
 }
 

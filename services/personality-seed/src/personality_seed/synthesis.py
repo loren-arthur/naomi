@@ -2,11 +2,22 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
 import httpx
+
+# Strip Qwen3-style `<think>...</think>` (and the older `<thinking>` form)
+# blocks the model emits before its actual answer when thinking mode is on.
+# We don't want internal monologue persisted into Naomi's system prompt;
+# only the synthesized personality prose.
+_THINK_RE = re.compile(r"<think(?:ing)?>.*?</think(?:ing)?>", re.DOTALL | re.IGNORECASE)
+
+
+def _strip_think_blocks(text: str) -> str:
+    return _THINK_RE.sub("", text).strip()
 
 # Relative to the package root (services/personality-seed/), the synthesis
 # system prompt lives at prompts/personality_synthesis.txt.
@@ -15,8 +26,13 @@ DEFAULT_PROMPT_PATH = _PACKAGE_ROOT / "prompts" / "personality_synthesis.txt"
 
 DEFAULT_TEMPERATURE = 0.85
 DEFAULT_TOP_P = 0.95
-DEFAULT_MAX_TOKENS = 600
-DEFAULT_TIMEOUT_S = 120.0
+# Qwen3 with thinking mode can burn 500-1500 tokens reasoning before the
+# personality starts; the 400-word personality itself is another ~500.
+# Bias toward generous: at 8K context with ~1K of input, there's no
+# reason to cap output. The model stops on its own when the personality
+# is done; max_tokens only matters if it doesn't.
+DEFAULT_MAX_TOKENS = 4096
+DEFAULT_TIMEOUT_S = 240.0
 
 
 @dataclass
@@ -98,9 +114,11 @@ def synthesize_personality(
     if not choices:
         raise SynthesisError("planner response had no choices")
     text = (choices[0].get("message") or {}).get("content") or ""
-    text = text.strip()
+    text = _strip_think_blocks(text)
     if not text:
-        raise SynthesisError("planner returned empty content")
+        raise SynthesisError(
+            "planner returned empty content (after stripping any <think> blocks)"
+        )
 
     usage = data.get("usage") or {}
     return SynthesisResult(

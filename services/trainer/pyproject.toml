@@ -1,0 +1,45 @@
+[project]
+name = "naomi-trainer"
+version = "0.1.0"
+description = "Naomi sleep-time trainer: planner DPO and amygdala-heads QLoRA fine-tunes from trace events"
+requires-python = ">=3.10"
+dependencies = [
+    # Always required: read trace JSONL, write adapter checkpoints,
+    # talk JSON to the orchestrator subprocess wrapper.
+    "pydantic>=2.7.0",
+]
+
+[project.optional-dependencies]
+unsloth = [
+    # Bringing the heavy ML stack in only when the user opts in. CUDA
+    # torch must be installed *before* this group; pip won't pick the
+    # right wheel automatically.
+    #
+    # Versions are upper-bounded to track what TRL / Unsloth currently
+    # support. transformers 5.x removed `TrainingArguments` from its
+    # public re-export and trl<=0.24 doesn't see it; bumping trl past
+    # the next compatible release is the right unlock.
+    "unsloth>=2024.10",
+    "trl>=0.11.0,<0.25",
+    "peft>=0.13.0",
+    "bitsandbytes>=0.43.0",
+    "datasets>=3.0.0",
+    "transformers>=4.44.0,<5.0",
+    "accelerate>=0.34.0",
+]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+naomi-trainer = "naomi_trainer.cli:main"
+
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

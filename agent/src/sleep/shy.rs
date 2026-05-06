@@ -84,6 +84,14 @@ fn build_reinforcement_map(
             if label.value.abs() < threshold {
                 continue;
             }
+            // Revision #5: only training-eligible labels reinforce. The
+            // SHY bump is a downstream consequence of "this label was
+            // significant enough to train on"; non-eligible labels keep
+            // the episode in the photographic store but should not
+            // boost retrieval salience.
+            if !label.training_eligible {
+                continue;
+            }
             let Some(cycle) = event_to_cycle.get(&label.subject_event_id) else {
                 continue;
             };
@@ -101,9 +109,7 @@ mod tests {
     use super::*;
     use crate::hippocampus::{HippoEpisode, InMemoryHippocampus};
     use chrono::Utc;
-    use naomi_trace::{
-        CycleId, Event, EventId, HippoWrite, OutcomeLabel, Payload, Sensitivity,
-    };
+    use naomi_trace::{CycleId, Event, EventId, HippoWrite, OutcomeLabel, Payload};
 
     fn ev_hippo_write(cycle: CycleId, episode: EpisodeId) -> Event {
         Event {
@@ -122,6 +128,8 @@ mod tests {
                 thread_id: None,
                 replay_priority: 1.0,
                 bulk_ingested: false,
+                entities: vec![],
+                relations: vec![],
             }),
         }
     }
@@ -140,6 +148,7 @@ mod tests {
                 label_kind: OutcomeLabelKind::GoalProgress,
                 value,
                 rationale: "test".into(),
+                training_eligible: true,
             }),
         }
     }
@@ -157,6 +166,8 @@ mod tests {
                 tags: vec![],
                 thread_id: None,
                 replay_priority: 1.0,
+                entities: vec![],
+                relations: vec![],
             })
             .await
             .unwrap();
@@ -168,6 +179,8 @@ mod tests {
                 tags: vec![],
                 thread_id: None,
                 replay_priority: 1.0,
+                entities: vec![],
+                relations: vec![],
             })
             .await
             .unwrap();

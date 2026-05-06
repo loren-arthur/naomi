@@ -101,6 +101,17 @@ pub enum Payload {
     ExecutorCall(ExecutorCall),
     ExecutorResult(ExecutorResult),
     HippoWrite(HippoWrite),
+    /// Back-fill of a `HippoWrite`'s summary/tags/entities, produced by
+    /// the nap consolidation pass once the just-completed task's
+    /// downstream is visible. Does not replace the original event; the
+    /// hippocampus index reads the most recent annotation.
+    HippoConsolidation(HippoConsolidation),
+    /// Marker emitted when amygdala valence/arousal cross thresholds
+    /// indicating a candidate boundary between episodes. Telemetry only
+    /// in v1 — `HippoWrite` cadence is still cycle-aligned. The signal
+    /// is recorded so we can calibrate thresholds before letting it drive
+    /// episode chunking.
+    EpisodeBoundary(EpisodeBoundary),
     CycleEnd(CycleEnd),
     AmygdalaStateCheckpoint(AmygdalaStateCheckpoint),
     NapStart(NapStart),
@@ -111,6 +122,12 @@ pub enum Payload {
     Reflection(Reflection),
     OutcomeLabel(OutcomeLabel),
     PlannerPreference(PlannerPreference),
+    /// Cross-check signal between reflection's hindsight valence and the
+    /// amygdala's real-time valence at the same event. Surfaces drift
+    /// between the planner's judgment and the amygdala's feeling. Both
+    /// signals are learned, so this preserves the "no mechanical
+    /// labeler" stance while giving us a second internal judgment.
+    JudgmentDivergence(JudgmentDivergence),
     TrainingRun(TrainingRun),
     SleepCycleEnd(SleepCycleEnd),
 }
@@ -281,6 +298,93 @@ pub struct HippoWrite {
     /// `true` if this write is from a bulk import (e.g. seeded reading
     /// material) rather than a live cycle.
     pub bulk_ingested: bool,
+    /// Entities mentioned in the episode. Empty at initial write —
+    /// populated by the nap consolidation pass when the planner has time
+    /// to extract them. Feeds the hippocampus's graph index for
+    /// associative retrieval.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entities: Vec<EntityRef>,
+    /// Relations between entities mentioned in the episode. Same
+    /// timing as `entities` — populated at consolidation, not at the
+    /// initial wake-time write.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relations: Vec<RelationRef>,
+}
+
+/// One entity referenced by an episode. `id` is a stable identifier
+/// (slugified surface form for v1; a real entity-resolution pass would
+/// canonicalize across episodes). `surface` is the literal phrase as it
+/// appeared in the episode.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EntityRef {
+    pub id: String,
+    pub kind: String,
+    pub surface: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RelationRef {
+    pub src: String,
+    pub dst: String,
+    pub kind: String,
+}
+
+/// Back-fill of a `HippoWrite` produced at nap consolidation. The
+/// payload mirrors the editable subset of `HippoWrite` — anything not
+/// present here is left as the original write recorded.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HippoConsolidation {
+    /// The episode being refined. The original `HippoWrite` event id is
+    /// `parent_id`; this field is the episode id for downstream joins
+    /// without re-walking the parent chain.
+    pub episode_id: EpisodeId,
+    pub summary_text: String,
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entities: Vec<EntityRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relations: Vec<RelationRef>,
+    /// True if the planner indicated this episode is substantively
+    /// redundant with a sibling within the same task. Aliasing logic is
+    /// future work; v1 records the verdict and otherwise treats the
+    /// episode normally.
+    #[serde(default)]
+    pub redundant_alias_of: Option<EpisodeId>,
+}
+
+/// Why this boundary fired. Telemetry-only in v1 — the boundary does
+/// not yet split or coalesce `HippoWrite` cadence.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoundaryKind {
+    /// `|Δvalence|` exceeded `valence_boundary_delta` between this and
+    /// the previous cycle's amygdala input readout.
+    HardValence,
+    /// `arousal` rose above `arousal_boundary_high` between this and
+    /// the previous cycle's amygdala input readout.
+    HardArousal,
+    /// Coalesce candidate — neither delta exceeded its threshold and
+    /// `|Δvalence| + Δarousal` was below the coalesce floor. Once
+    /// coalescing is wired up this flag means "do not write a new
+    /// episode," but in v1 it is informational.
+    SoftCoalesce,
+    /// Default at warmup or the first cycle of a thread, when no prior
+    /// signal exists to compute deltas against.
+    Warmup,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EpisodeBoundary {
+    pub kind: BoundaryKind,
+    /// Delta from the previous input readout's valence to this cycle's.
+    pub delta_valence: f32,
+    /// Delta from the previous input readout's arousal to this cycle's.
+    pub delta_arousal: f32,
+    /// Current cycle's input-readout valence, copied for downstream
+    /// consumers that don't want to walk back to the matching
+    /// `AmygdalaReadout`.
+    pub current_valence: f32,
+    pub current_arousal: f32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -354,6 +458,35 @@ pub struct OutcomeLabel {
     pub label_kind: OutcomeLabelKind,
     pub value: f32,
     pub rationale: String,
+    /// Whether this label clears the eligibility floor for weight-level
+    /// training. Mid-RPE / low-salience events stay in the trace and
+    /// feed reflection but do not become training data. Defaults to
+    /// `true` so events written before the field existed train as
+    /// before.
+    #[serde(default = "default_true")]
+    pub training_eligible: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JudgmentDivergence {
+    /// The wake-time event being cross-checked — typically an
+    /// `AmygdalaReadout`.
+    pub subject_event_id: EventId,
+    /// The reflection-emitted `OutcomeLabel` whose value is the hindsight
+    /// signal.
+    pub label_event_id: EventId,
+    /// Real-time signal at the wake event (from `AmygdalaReadout.signal`).
+    pub wake_value: f32,
+    /// Reflection-time hindsight value.
+    pub hindsight_value: f32,
+    /// `hindsight_value - wake_value`. Positive means reflection was more
+    /// favorable than the amygdala's real-time reading; negative means
+    /// reflection was harsher.
+    pub divergence: f32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -376,6 +509,19 @@ pub struct TrainingRun {
 pub struct SleepCycleEnd {
     pub status: SleepStatus,
     pub checkpoint_ref: String,
+    /// Fraction of `OutcomeLabel` events from this sleep cycle that
+    /// cleared the training-eligibility floor. `None` when the cycle
+    /// emitted no labels (no reflection ran or no batches qualified).
+    /// Surfaces drift in the eligibility rule's selectivity over time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub training_eligibility_ratio: Option<f32>,
+    /// Mean absolute `JudgmentDivergence.divergence` over this sleep
+    /// cycle's cross-checks. `None` if no divergence events were
+    /// emitted. A persistent non-zero value flags drift between the
+    /// reflector's judgment and the amygdala's real-time signal —
+    /// fed back into reflection's prompt at the next cycle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_abs_judgment_divergence: Option<f32>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

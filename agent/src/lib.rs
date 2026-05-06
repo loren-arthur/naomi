@@ -21,10 +21,13 @@ pub mod neuromod;
 pub mod parser;
 pub mod prompts;
 pub mod pump;
+pub mod read_doc;
 pub mod recovery;
 pub mod render;
 pub mod sensor;
+pub mod cfg;
 pub mod sleep;
+pub mod supervisor;
 pub mod tui;
 pub mod working_memory;
 
@@ -37,6 +40,7 @@ pub use lifecycle_tools::{StartSleepTool, TakeNapTool, WaitTool};
 pub use neuromod::NeuromodBus;
 pub use prompts::Prompts;
 pub use pump::{PumpCtx, run_pump};
+pub use read_doc::ReadDocChunkTool;
 pub use sensor::{ClockSensor, Sensor, SensorError, StdinChat};
 pub use tui::{
     AmygdalaEntry, BusUserMessageTool, ExecutorEntry, PlanSnapshot, TappedPlanner, TuiBus,

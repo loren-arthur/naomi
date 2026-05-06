@@ -2,7 +2,74 @@
 
 A long-lived personal agent built around a single self-improving loop.
 
-> **Status: design phase.** The architecture in this README and the [docs/](docs/) tree captures the intended design. Implementation has not started beyond an empty Rust scaffold and a candle GPU smoke test (see [orchestrator/](orchestrator/)).
+> **Status: runnable.** Wake loop is live: orchestrator + amygdala service + planner + TUI + nap continuity + hippocampus writes + startup recovery + personality seeder. Sleep training pipeline is in flight separately. The architecture in this README and [docs/](docs/) is the design map; what's built is summarized in **Quick start** below.
+
+---
+
+## Quick start
+
+Three terminals, plus a one-time personality seed.
+
+**Set up once** (Rust workspace + two Python services):
+
+```bash
+# 1. Rust workspace builds without prerequisites:
+cargo build --release -p naomi-orchestrator
+
+# 2. Amygdala service venv (RWKV-7 trunk, FastAPI):
+cd services/amygdala
+python -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev]"
+deactivate && cd ../..
+
+# 3. Planner venv (llama.cpp serving Qwen3-14B Q4_K_M):
+uv venv ~/.naomi/vllm-venv --python 3.12
+source ~/.naomi/vllm-venv/bin/activate
+CMAKE_ARGS="-DGGML_CUDA=on" uv pip install 'llama-cpp-python[server]' huggingface-hub
+deactivate
+
+# 4. Personality seeder venv (Swiss Ephemeris, one-shot):
+cd services/personality-seed
+python -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev]"
+deactivate && cd ../..
+```
+
+**Run it** (three terminals):
+
+```bash
+# Terminal 1: amygdala trunk on :8081
+./scripts/serve-amygdala.sh
+
+# Terminal 2: planner on :8000 (downloads ~9GB GGUF on first run)
+./scripts/serve-planner.sh
+
+# Terminal 3: naomi (with TUI)
+./scripts/run-naomi.sh -- --tui
+```
+
+Hit `Esc` or `Ctrl+C` in the TUI to exit. Trace lands in `./naomi-data/events/`.
+
+**Seed a personality once** (after the planner is running):
+
+```bash
+cd services/personality-seed && source .venv/bin/activate
+naomi-seed-personality \
+  --lat <your_lat> --lon <your_lon> \
+  --datetime "<naomi_first_boot_iso>" --tz "America/New_York" \
+  --data-dir ../../naomi-data \
+  --planner-url http://127.0.0.1:8000 \
+  --planner-model Qwen/Qwen3-14B
+```
+
+Naomi's "first boot" timestamp is the `timestamp_wall` of the first event in your earliest trace file — `head -1 naomi-data/events/<earliest>.jsonl` and read `.timestamp_wall`. Or pick a fresh moment, nuke `naomi-data/`, and let the next run write the canonical first event.
+
+**Detail docs:**
+- [scripts/README.md](scripts/README.md) — launch flags, environment variables, integration test
+- [services/amygdala/README.md](services/amygdala/README.md) — RWKV-7 trunk + heads + RND online training, env config
+- [services/personality-seed/README.md](services/personality-seed/README.md) — natal chart + synthesis details
+
+**Sanity check without GPU:** `./scripts/serve-amygdala.sh --mock & ./scripts/run-naomi.sh --all-stub` — exercises the loop end-to-end with no model load.
 
 ---
 

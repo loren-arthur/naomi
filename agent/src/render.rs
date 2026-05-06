@@ -41,7 +41,10 @@ pub fn render_for_amygdala(event: &Event) -> Option<RenderedEvent> {
         | Payload::OutcomeLabel(_)
         | Payload::PlannerPreference(_)
         | Payload::TrainingRun(_)
-        | Payload::SleepCycleEnd(_) => return None,
+        | Payload::SleepCycleEnd(_)
+        | Payload::HippoConsolidation(_)
+        | Payload::EpisodeBoundary(_)
+        | Payload::JudgmentDivergence(_) => return None,
     };
     Some(RenderedEvent {
         kind: kind.to_string(),
