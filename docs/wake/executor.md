@@ -8,7 +8,7 @@ Stateless dispatch of `(tool, args)` to whatever real-world API actually runs it
 
 ## Inputs
 
-- `PlanCommit` from the planner — a structured `Plan` (goal + steps with reasons + expected outcomes).
+- `PlanCommit` from the planner — a structured `Plan` (steps, where each step is a tool call carrying its own `reason`). Goal context lives in `prompts/goals.txt` (rendered into the system prompt every cycle) and is captured per-episode as `goals_snapshot` on `EpisodeWrite`.
 - A `step_index: u32` from the orchestrator naming which step to dispatch this cycle (the working memory cursor).
 - Tool registry (which tool name maps to which implementation).
 

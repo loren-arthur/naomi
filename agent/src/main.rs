@@ -24,10 +24,12 @@ use naomi_inference::{AmygdalaTrunk, Embedder, NaomiId, Planner};
 use naomi_orchestrator::cfg::NaomiCfg;
 use naomi_orchestrator::dev_stubs::{StubAmygdala, StubEmbedder, StubPlanner};
 use naomi_orchestrator::{
-    BusUserMessageTool, ClockSensor, Config, InMemoryHippocampus, LifecycleHandle, LifecycleSignal,
-    NeuromodBus, Prompts, PumpCtx, ReadDocChunkTool, Sensor, StartSleepTool, StdinChat,
-    TakeNapTool, TappedPlanner, Tool, ToolRegistry, TuiBus, TuiSensor, Tunables, UserMessageTool,
-    WaitTool, WorkingMemory, run_pump, run_tui, tui_layer,
+    BusUserMessageTool, ClockSensor, Config, DeepRecallTool, InMemoryHippocampus, JobRegistry,
+    KillJobTool, LifecycleHandle, LifecycleSignal, NeuromodBus, ProcessStatusSensor, Prompts,
+    PumpCtx, PythonRemoteTool, RemoteTool, Sensor, StartSleepTool, StdinChat, TakeNapTool,
+    TappedPlanner, Tool, ToolRegistry, ToolResultSensor, TuiBus, TuiSensor, Tunables,
+    UserMessageTool, WorkerHandle, WorkingMemory, run_pump, run_tui, run_worker,
+    tui_layer,
 };
 use naomi_trace::{TraceWriter, event::Clock};
 
@@ -46,45 +48,179 @@ struct Cli {
     #[arg(long, default_value = "./naomi-data")]
     data_dir: PathBuf,
 
+    /// Process role. `core` (default) runs the orchestrator; `worker`
+    /// runs the world-tool host that core spawns. The worker is meant
+    /// to be spawned by core, not invoked directly.
+    #[arg(long, value_enum, default_value_t = Mode::Core)]
+    mode: Mode,
+
+    /// Worker-only: path to the UDS the worker should bind. Set by core
+    /// when it spawns the worker; ignored in core mode.
+    #[arg(long)]
+    worker_socket: Option<PathBuf>,
+
     /// Skip startup recovery: ignore prior trace + amygdala checkpoint
     /// and start with empty WM / fresh amygdala session.
     #[arg(long)]
     no_recover: bool,
+
+    /// Force plain stdin/stdout chat, overriding `[ui] tui` from
+    /// naomi.toml. Useful for tests, scripted runs, and piping.
+    #[arg(long)]
+    headless: bool,
+
+    /// Run as a daemon: expose an IPC server on a Unix domain socket,
+    /// take chat input via `POST /input` instead of stdin, and stream
+    /// trace events via `GET /events` (SSE). Implies `--headless`.
+    /// Default socket: <data-dir>/naomid.sock.
+    #[arg(long)]
+    ipc: bool,
+
+    /// Override the IPC socket path. Only meaningful with `--ipc`.
+    #[arg(long)]
+    ipc_socket: Option<PathBuf>,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Core,
+    Worker,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
+    if cli.mode == Mode::Worker {
+        return run_worker_mode(cli).await;
+    }
+
     // 1. Filesystem layout + config bootstrap.
+    //
+    // The parent provisions only orchestrator-owned dirs (events,
+    // checkpoints, prompts) — these stay loren-owned and physically
+    // out of reach of skill subprocesses. Worker-writable dirs
+    // (skills, scratch, run, python_jobs, pip_logs, venv) are
+    // operator-provisioned; the worker is the only thing that writes
+    // *inside* data_dir, preserving the sandbox boundary.
     std::fs::create_dir_all(&cli.data_dir)?;
     std::fs::create_dir_all(cli.data_dir.join("events"))?;
     std::fs::create_dir_all(cli.data_dir.join("checkpoints"))?;
     let prompts_dir = cli.data_dir.join("prompts");
     std::fs::create_dir_all(&prompts_dir)?;
+    // Materialize compiled-in prompt defaults to disk so `read_file` and
+    // `edit_file` see the same content the planner does. Existing files on
+    // disk (overrides) are left alone — only missing keys get written.
+    for (key, body) in naomi_orchestrator::prompts::defaults() {
+        let path = prompts_dir.join(format!("{key}.txt"));
+        if !path.exists() {
+            std::fs::write(&path, body).with_context(|| {
+                format!("seed default prompt to {}", path.display())
+            })?;
+        }
+    }
     NaomiCfg::write_starter_if_missing(&cli.data_dir).context("write starter naomi.toml")?;
     let cfg = NaomiCfg::load(&cli.data_dir).context("load naomi.toml")?;
 
-    // 2. Logging. TUI mode allocates the bus up-front so the tracing
-    //    layer can route into the same channels.
-    let tui_bus = if cfg.ui.tui { Some(TuiBus::new()) } else { None };
+    // 2. Logging. Every mode writes to <data-dir>/logs/<name>.log.
+    //
+    //    - TUI mode: file is the only sink (the fmt layer can't write
+    //      to stdout — that's the alt-screen). The tui layer routes
+    //      to in-app panes alongside.
+    //    - IPC daemon: file only. Users interact via the TUI client,
+    //      which renders the trace stream — daemon stderr would just
+    //      clutter whatever terminal launched it.
+    //    - Headless: file + stderr.
+    //
+    //    `--ipc` takes the chat sensor over IPC, so the local TUI /
+    //    stdin chat stops making sense in the same process; force it
+    //    off.
+    let tui_enabled = cfg.ui.tui && !cli.headless && !cli.ipc;
+    let tui_bus = if tui_enabled { Some(TuiBus::new()) } else { None };
+    let log_dir = cli.data_dir.join("logs");
+    std::fs::create_dir_all(&log_dir).context("create logs/")?;
+    let log_basename = if cli.ipc { "naomid.log" } else { "naomi.log" };
+    let log_path = log_dir.join(log_basename);
     let env_filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let open_log = || -> Result<std::fs::File> {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .with_context(|| format!("open {}", log_path.display()))
+    };
     if let Some(bus) = &tui_bus {
+        let log_file = open_log()?;
+        let file_layer = tracing_subscriber::fmt::layer()
+            .with_writer(std::sync::Mutex::new(log_file))
+            .with_ansi(false);
         tracing_subscriber::registry()
             .with(env_filter)
             .with(tui_layer::<tracing_subscriber::Registry>(bus.clone()))
+            .with(file_layer)
+            .init();
+
+        // Panic hook: leave the alt screen / disable raw mode / show
+        // cursor before printing, then dump the panic to the log file
+        // so it survives the terminal reset.
+        let panic_log_path = log_path.clone();
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = crossterm::terminal::disable_raw_mode();
+            let _ = crossterm::execute!(
+                std::io::stdout(),
+                crossterm::event::DisableMouseCapture,
+                crossterm::terminal::LeaveAlternateScreen,
+                crossterm::cursor::Show
+            );
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&panic_log_path)
+            {
+                use std::io::Write;
+                let _ = writeln!(f, "\n=== PANIC ===\n{info}\n");
+            }
+            prev_hook(info);
+        }));
+    } else if cli.ipc {
+        // Daemon: file only. The TUI client owns the user-facing
+        // surface; daemon stderr would just leak into whatever terminal
+        // launched it.
+        let log_file = open_log()?;
+        let file_layer = tracing_subscriber::fmt::layer()
+            .with_writer(std::sync::Mutex::new(log_file))
+            .with_ansi(false);
+        tracing_subscriber::registry()
+            .with(env_filter)
+            .with(file_layer)
             .init();
     } else {
-        tracing_subscriber::fmt().with_env_filter(env_filter).init();
+        // Headless: file + stderr.
+        let log_file = open_log()?;
+        let file_layer = tracing_subscriber::fmt::layer()
+            .with_writer(std::sync::Mutex::new(log_file))
+            .with_ansi(false);
+        let stderr_layer = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
+        tracing_subscriber::registry()
+            .with(env_filter)
+            .with(file_layer)
+            .with(stderr_layer)
+            .init();
     }
+    info!(log = %log_path.display(), "startup: logs going here");
 
     // 3. Optional supervisor — naomi owns the planner / amygdala
     //    children so it can stop the planner before sleep-time
     //    training claims the GPU.
-    let mut supervisor = cfg.build_supervisor();
+    let mut supervisor = cfg
+        .build_supervisor()
+        .map(|sup| sup.with_log_dir(log_dir.clone()));
     if let Some(sup) = supervisor.as_mut() {
+        info!("startup: starting managed children (planner/amygdala/embedder)");
         sup.start_all().await.context("supervisor: start managed children")?;
+        info!("startup: managed children healthy");
     }
 
     // 4. Runtime config. URLs/model names come from naomi.toml; the
@@ -92,10 +228,10 @@ async fn main() -> Result<()> {
     //    enabled, and ignored by stubs otherwise.
     let tunables = Tunables::default();
     let prompts = Prompts::load_or_default(&prompts_dir);
-    let naomi_id = NaomiId::new();
+    let naomi_id = load_or_mint_naomi_id(&cli.data_dir)?;
     let planner_url = cfg.planner_url();
     let amygdala_url = cfg.amygdala_url();
-    let embedder_url = cfg.embedder.url.clone();
+    let embedder_url = cfg.embedder_url();
     let planner_model = cfg
         .planner
         .model
@@ -120,12 +256,29 @@ async fn main() -> Result<()> {
         training_mode: cfg.training_mode(),
     };
 
+    info!("startup: opening trace + initializing wake-side state");
     // 5. Trace + clock + wake-side mutable state.
-    let trace = TraceWriter::open(&config.data_dir, config.tunables.trace_queue_capacity).await?;
+    //
+    // In `--ipc` mode the trace is opened with a broadcast tee so the
+    // IPC server can fan events out to subscribed clients without
+    // adding any path through the cycle.
+    let event_tee = if cli.ipc {
+        Some(tokio::sync::broadcast::channel::<naomi_trace::Event>(1024).0)
+    } else {
+        None
+    };
+    let trace = TraceWriter::open_with_tee(
+        &config.data_dir,
+        config.tunables.trace_queue_capacity,
+        event_tee.clone(),
+    )
+    .await?;
     let clock = Clock::new();
     let mut bus = NeuromodBus::default();
     let mut wm = WorkingMemory::default();
-    let mut hippo = InMemoryHippocampus::new(embedder_dim);
+    wm.recent_trace_cap = tunables.recent_trace_cap;
+    let mut hippo = InMemoryHippocampus::new(embedder_dim)
+        .with_salience_weight(tunables.retrieval_salience_weight);
 
     // 6. Recovery — replay trace into a fresh WM + remember last
     //    amygdala checkpoint blob so we resume mid-conversation.
@@ -150,36 +303,122 @@ async fn main() -> Result<()> {
         }
     };
 
-    // 7. Lifecycle handle + tool registry.
+    // 7. Lifecycle handle + tool registry. Organ tools (lifecycle,
+    //    deep_recall, user_message) live in core. World tools (filesystem
+    //    + subprocess) live in the worker process under a separate UID;
+    //    we ask it to enumerate them and register a `RemoteTool` shim per
+    //    name. Worker spawn is awaited here because the planner's first
+    //    prompt depends on the registry being populated.
     let lifecycle = LifecycleHandle::new();
+    info!("startup: spawning tool worker");
+    let worker = match tokio::time::timeout(
+        Duration::from_secs(15),
+        WorkerHandle::spawn(&cli.data_dir, cfg.worker.run_as.as_deref()),
+    )
+    .await
+    {
+        Ok(Ok(w)) => w,
+        Ok(Err(e)) => return Err(e).context("spawn tool worker"),
+        Err(_) => {
+            anyhow::bail!(
+                "tool worker did not come up within 15s — check {}/logs/ for the worker subprocess. Last good startup was without the worker; if you need a quick unblock, set NAOMI_WORKER_DISABLE=1 (planned escape hatch) or run with --no-recover and inspect logs.",
+                cli.data_dir.display()
+            );
+        }
+    };
+    info!("startup: worker connected, listing tools");
+    let remote_tools = match tokio::time::timeout(Duration::from_secs(10), worker.list_tools()).await
+    {
+        Ok(Ok(tools)) => tools,
+        Ok(Err(e)) => return Err(e).context("list worker tools"),
+        Err(_) => anyhow::bail!("worker list_tools hung past 10s"),
+    };
+    info!(count = remote_tools.len(), "worker: registered remote tools");
+
+    let (jobs, job_completions) = JobRegistry::new();
+
     let mut tools = ToolRegistry::new();
     let user_message_tool: Arc<dyn Tool> = match &tui_bus {
         Some(bus) => Arc::new(BusUserMessageTool::new(bus.clone())),
+        None if cli.ipc => Arc::new(UserMessageTool::silent()),
         None => Arc::new(UserMessageTool::new()),
     };
     tools.register(user_message_tool);
-    tools.register(Arc::new(WaitTool));
     tools.register(Arc::new(TakeNapTool::new(lifecycle.clone())));
     tools.register(Arc::new(StartSleepTool::new(lifecycle.clone())));
-    tools.register(Arc::new(ReadDocChunkTool));
+    tools.register(Arc::new(DeepRecallTool));
+    tools.register(Arc::new(KillJobTool::new(jobs.clone())));
+    for desc in remote_tools {
+        // Python is the one async tool: it goes through SpawnPython /
+        // CancelPython on the worker protocol, not Execute. Every other
+        // remote tool is sync.
+        let tool: Arc<dyn Tool> = if desc.name == "python" {
+            Arc::new(PythonRemoteTool::new(desc, worker.clone()))
+        } else {
+            Arc::new(RemoteTool::new(desc, worker.clone()))
+        };
+        tools.register(tool);
+    }
 
-    // 8. Sensors. TUI swaps stdin for the input-field channel.
+    // 8. Sensors. TUI swaps stdin for the input-field channel; `--ipc`
+    // swaps stdin for an mpsc fed by the IPC server's `POST /input`.
     let last_sleep: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
-    let chat_sensor: Box<dyn Sensor> = match &tui_bus {
-        Some(bus) => {
-            let rx = bus
-                .take_user_in_rx()
-                .await
-                .expect("user_in_rx not yet taken");
-            Box::new(TuiSensor::new(rx))
-        }
-        None => Box::new(StdinChat::new()),
+    let (ipc_input_tx, ipc_chat_sensor) = if cli.ipc {
+        let (tx, sensor) = naomi_orchestrator::IpcSensor::channel();
+        (Some(tx), Some(sensor))
+    } else {
+        (None, None)
     };
+    let chat_sensor: Box<dyn Sensor> = if let Some(sensor) = ipc_chat_sensor {
+        Box::new(sensor)
+    } else {
+        match &tui_bus {
+            Some(bus) => {
+                let rx = bus
+                    .take_user_in_rx()
+                    .await
+                    .expect("user_in_rx not yet taken");
+                Box::new(TuiSensor::new(rx))
+            }
+            None => Box::new(StdinChat::new()),
+        }
+    };
+
+    info!("startup: sensors ready");
+    // Spawn the IPC server now that we have both the event tee and the
+    // input sender. Health is best-effort: a bind failure aborts.
+    if cli.ipc {
+        let socket_path = cli
+            .ipc_socket
+            .clone()
+            .unwrap_or_else(|| naomi_orchestrator::ipc::default_socket_path(&cli.data_dir));
+        let tee = event_tee
+            .clone()
+            .expect("event_tee allocated when --ipc is set");
+        let input_tx = ipc_input_tx
+            .clone()
+            .expect("ipc_input_tx allocated when --ipc is set");
+        naomi_orchestrator::ipc::serve(
+            socket_path.clone(),
+            cli.data_dir.join("events"),
+            tee,
+            input_tx,
+        )
+        .await
+        .context("start ipc server")?;
+        info!(socket = %socket_path.display(), "ipc: ready");
+    }
     let mut sensors: Vec<Box<dyn Sensor>> = vec![
         chat_sensor,
         Box::new(ClockSensor::new(
             Duration::from_millis(config.tunables.clock_interval_ms),
             last_sleep.clone(),
+        )),
+        Box::new(ToolResultSensor::new(job_completions)),
+        Box::new(ProcessStatusSensor::new(
+            jobs.clone(),
+            Duration::from_millis(config.tunables.clock_interval_ms),
+            config.data_dir.join("python_jobs"),
         )),
     ];
 
@@ -251,9 +490,11 @@ async fn main() -> Result<()> {
     info!(
         naomi_id = %naomi_id,
         data_dir = %config.data_dir.display(),
-        tui = cfg.ui.tui,
+        tui = tui_enabled,
+        headless = cli.headless,
         managed_planner = cfg.planner.manage,
         managed_amygdala = cfg.amygdala.manage,
+        managed_embedder = cfg.embedder.manage,
         "naomi up — type to chat, Ctrl+C to exit"
     );
 
@@ -270,6 +511,7 @@ async fn main() -> Result<()> {
         bus: &mut bus,
         hippo: &mut hippo,
         tools: &tools,
+        jobs: &jobs,
         thread_id: None,
         adapter_id: None,
         sensors: &mut sensors,
@@ -328,10 +570,68 @@ async fn main() -> Result<()> {
         sup.stop_all().await;
     }
 
+    worker.shutdown().await;
+
     if let Err(e) = trace.shutdown().await {
         warn!("trace writer shutdown error: {e}");
     }
 
     info!("goodbye");
     Ok(())
+}
+
+/// Worker subprocess entry point. Reached when the parent re-invokes
+/// the binary with `--mode worker`; the parent passes `--worker-socket`
+/// for the UDS to bind. Logs to `<data-dir>/run/worker.log` (the same
+/// worker-owned dir that holds the UDS), so the naomi user can append
+/// freely without crossing the sandbox boundary into the parent-owned
+/// `<data-dir>/logs/` (where naomid.log / planner.log live).
+/// Read `<data_dir>/naomi_id` if present; otherwise mint a fresh id and
+/// write it. naomi_id is the unit of identity for memory/training routing,
+/// so it must survive daemon restarts even though the trace and amygdala
+/// checkpoint are independently persisted.
+fn load_or_mint_naomi_id(data_dir: &std::path::Path) -> Result<NaomiId> {
+    use std::io::Write;
+    let path = data_dir.join("naomi_id");
+    if path.exists() {
+        let raw = std::fs::read_to_string(&path)
+            .with_context(|| format!("read {}", path.display()))?;
+        let uuid = uuid::Uuid::parse_str(raw.trim())
+            .with_context(|| format!("parse naomi_id at {}", path.display()))?;
+        info!(naomi_id = %uuid, "startup: loaded naomi_id from disk");
+        return Ok(NaomiId(uuid));
+    }
+    let id = NaomiId::new();
+    std::fs::create_dir_all(data_dir)
+        .with_context(|| format!("create {}", data_dir.display()))?;
+    let mut f = std::fs::File::create(&path)
+        .with_context(|| format!("create {}", path.display()))?;
+    writeln!(f, "{id}").with_context(|| format!("write {}", path.display()))?;
+    info!(naomi_id = %id, path = %path.display(), "startup: minted naomi_id");
+    Ok(id)
+}
+
+async fn run_worker_mode(cli: Cli) -> Result<()> {
+    let env_filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let log_dir = cli.data_dir.join("run");
+    std::fs::create_dir_all(&log_dir).context("worker: create run/")?;
+    let log_path = log_dir.join("worker.log");
+    let log_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .with_context(|| format!("worker: open {}", log_path.display()))?;
+    tracing_subscriber::fmt()
+        .with_env_filter(env_filter)
+        .with_writer(std::sync::Mutex::new(log_file))
+        .with_ansi(false)
+        .init();
+
+    let socket = cli
+        .worker_socket
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("--worker-socket is required in worker mode"))?;
+    info!(socket = %socket.display(), "worker: starting");
+    run_worker(socket, cli.data_dir.clone()).await
 }

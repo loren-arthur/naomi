@@ -10,7 +10,6 @@
 //! paragraph break, then sentence break, then newline, before
 //! hard-cutting on a UTF-8 char boundary.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
@@ -19,7 +18,12 @@ use tokio::process::Command;
 
 use crate::executor::{Tool, ToolError, ToolKind};
 
-const DEFAULT_MAX_BYTES: usize = 8000;
+/// Default per-call chunk size. Deliberately small so a single chunk fits
+/// within the reflector's uniform per-event truncation (`event_truncation_chars`
+/// in `Tunables`); reading a long doc means many small cycles, which gives
+/// finer-grained outcome attribution at sleep. The planner can pass a larger
+/// `max_bytes` explicitly when it has reason to.
+const DEFAULT_MAX_BYTES: usize = 1500;
 const MAX_MAX_BYTES: usize = 32_000;
 /// Backward search window for a clean boundary, in bytes.
 const SNAP_WINDOW: usize = 1200;
@@ -34,8 +38,8 @@ impl Tool for ReadDocChunkTool {
     fn description(&self) -> &str {
         "Read a slice of a document (text, markdown, code, or pdf) starting \
          at a byte offset. Returns the slice plus next_offset for the next \
-         call. Args: path (string, required), offset (int, default 0), \
-         max_bytes (int, default 8000, capped at 32000). Use repeatedly to \
+         call. Args: file_path (string, required), offset (int, default 0), \
+         max_bytes (int, default 1500, capped at 32000). Use repeatedly to \
          walk a long document; check eof in the result to know when to stop."
     }
     fn kind(&self) -> ToolKind {
@@ -45,58 +49,21 @@ impl Tool for ReadDocChunkTool {
         json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string" },
+                "file_path": { "type": "string" },
                 "offset": { "type": "integer", "minimum": 0 },
                 "max_bytes": { "type": "integer", "minimum": 1 }
             },
-            "required": ["path"],
+            "required": ["file_path"],
             "additionalProperties": false
         })
     }
-    fn parse_call(
-        &self,
-        attrs: HashMap<String, String>,
-        body: String,
-    ) -> Result<Value, ToolError> {
-        let path = attrs
-            .get("path")
-            .cloned()
-            .or_else(|| {
-                let trimmed = body.trim();
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed.to_string())
-                }
-            })
-            .ok_or_else(|| ToolError::InvalidArgs {
-                tool: "read_doc_chunk".into(),
-                message: "missing 'path' attribute".into(),
-            })?;
-        let mut out = json!({ "path": path });
-        if let Some(s) = attrs.get("offset") {
-            let n: usize = s.parse().map_err(|_| ToolError::InvalidArgs {
-                tool: "read_doc_chunk".into(),
-                message: format!("offset must be a non-negative integer, got {s:?}"),
-            })?;
-            out["offset"] = json!(n);
-        }
-        if let Some(s) = attrs.get("max_bytes") {
-            let n: usize = s.parse().map_err(|_| ToolError::InvalidArgs {
-                tool: "read_doc_chunk".into(),
-                message: format!("max_bytes must be a positive integer, got {s:?}"),
-            })?;
-            out["max_bytes"] = json!(n);
-        }
-        Ok(out)
-    }
     async fn execute(&self, args: Value) -> Result<Value, ToolError> {
         let path_str = args
-            .get("path")
+            .get("file_path")
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolError::InvalidArgs {
                 tool: "read_doc_chunk".into(),
-                message: "missing string field 'path'".into(),
+                message: "missing string field 'file_path'".into(),
             })?;
         let path = PathBuf::from(path_str);
         let offset = args
@@ -255,7 +222,7 @@ mod tests {
         let f = write_tmp("hello world\n", "txt").await;
         let tool = ReadDocChunkTool;
         let out = tool
-            .execute(json!({ "path": f.path().to_str().unwrap() }))
+            .execute(json!({ "file_path": f.path().to_str().unwrap() }))
             .await
             .unwrap();
         assert_eq!(out["content"], "hello world\n");
@@ -275,7 +242,7 @@ mod tests {
         let tool = ReadDocChunkTool;
         let out = tool
             .execute(json!({
-                "path": f.path().to_str().unwrap(),
+                "file_path": f.path().to_str().unwrap(),
                 "max_bytes": 800
             }))
             .await
@@ -296,7 +263,7 @@ mod tests {
         loop {
             let out = tool
                 .execute(json!({
-                    "path": f.path().to_str().unwrap(),
+                    "file_path": f.path().to_str().unwrap(),
                     "offset": offset,
                     "max_bytes": 8
                 }))
@@ -317,7 +284,7 @@ mod tests {
     async fn missing_file_errors() {
         let tool = ReadDocChunkTool;
         let err = tool
-            .execute(json!({ "path": "/nonexistent/path.txt" }))
+            .execute(json!({ "file_path": "/nonexistent/path.txt" }))
             .await
             .unwrap_err();
         assert!(err.to_string().contains("file not found"));

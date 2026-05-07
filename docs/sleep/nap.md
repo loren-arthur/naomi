@@ -36,9 +36,8 @@ No training, no labeling, no compaction. Anything that touches model weights or 
 | `WorkingMemory.recent_outcomes` | clear |
 | `WorkingMemory.retrieved` (Tier 2) | clear |
 | `WorkingMemory.conversation` | clear |
-| `WorkingMemory.current_observation` | clear |
+| `WorkingMemory.current_observations` | clear |
 | `NeuromodSnapshot.arousal` | reset to `AROUSAL_BASELINE` |
-| `NeuromodSnapshot.tonic_reward` | reset to `TONIC_REWARD_BASELINE` |
 | Hippocampus, trace, model weights | **untouched** |
 
 ## Inputs / outputs

@@ -15,10 +15,10 @@ use std::collections::HashMap;
 use std::path::Path;
 
 const DEFAULT_PERSONALITY: &str = include_str!("../prompts/personality.txt");
+const DEFAULT_GOALS: &str = include_str!("../prompts/goals.txt");
 const DEFAULT_SYSTEM_CORE: &str = include_str!("../prompts/system_core.txt");
 const DEFAULT_NEUROMOD_GUIDANCE: &str = include_str!("../prompts/neuromod_guidance.txt");
 const DEFAULT_TOOL_USER_MESSAGE: &str = include_str!("../prompts/tool_user_message.txt");
-const DEFAULT_TOOL_WAIT: &str = include_str!("../prompts/tool_wait.txt");
 const DEFAULT_TOOL_TAKE_NAP: &str = include_str!("../prompts/tool_take_nap.txt");
 const DEFAULT_TOOL_START_SLEEP: &str = include_str!("../prompts/tool_start_sleep.txt");
 const DEFAULT_NAP_SUMMARY: &str = include_str!("../prompts/nap_summary.txt");
@@ -28,10 +28,10 @@ const DEFAULT_NAP_SUMMARY: &str = include_str!("../prompts/nap_summary.txt");
 pub fn defaults() -> HashMap<String, String> {
     let mut m = HashMap::new();
     m.insert("personality".into(), DEFAULT_PERSONALITY.into());
+    m.insert("goals".into(), DEFAULT_GOALS.into());
     m.insert("system_core".into(), DEFAULT_SYSTEM_CORE.into());
     m.insert("neuromod_guidance".into(), DEFAULT_NEUROMOD_GUIDANCE.into());
     m.insert("tool_user_message".into(), DEFAULT_TOOL_USER_MESSAGE.into());
-    m.insert("tool_wait".into(), DEFAULT_TOOL_WAIT.into());
     m.insert("tool_take_nap".into(), DEFAULT_TOOL_TAKE_NAP.into());
     m.insert("tool_start_sleep".into(), DEFAULT_TOOL_START_SLEEP.into());
     m.insert("nap_summary".into(), DEFAULT_NAP_SUMMARY.into());
@@ -112,10 +112,10 @@ mod tests {
     fn defaults_include_required_keys() {
         let p = Prompts::new();
         assert!(p.get("personality").is_some());
+        assert!(p.get("goals").is_some());
         assert!(p.get("system_core").is_some());
         assert!(p.get("neuromod_guidance").is_some());
         assert!(p.get("tool_user_message").is_some());
-        assert!(p.get("tool_wait").is_some());
         assert!(p.get("tool_take_nap").is_some());
         assert!(p.get("tool_start_sleep").is_some());
         assert!(p.get("nap_summary").is_some());
@@ -124,7 +124,7 @@ mod tests {
     #[test]
     fn override_replaces_default() {
         let mut p = Prompts::new();
-        p.set("tool_wait", "wait — replaced");
-        assert_eq!(p.get("tool_wait"), Some("wait — replaced"));
+        p.set("tool_take_nap", "take_nap — replaced");
+        assert_eq!(p.get("tool_take_nap"), Some("take_nap — replaced"));
     }
 }

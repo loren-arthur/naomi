@@ -63,7 +63,7 @@ Wake-emitted:
 | Type | Payload (sketch) | parent_id points to | Notes |
 |---|---|---|---|
 | `Observation` | `{ channel, raw, structured, source?, sensitivity }` | (none — opens a cycle) OR prior `ExecutorResult` | first event of a cycle |
-| `NeuromodSnapshot` | `{ arousal, tonic_reward, mode, context_pressure }` | (none) | cycle start + on significant changes |
+| `NeuromodSnapshot` | `{ arousal, mode, context_pressure }` | (none) | cycle start + on significant changes |
 | `WorkingMemoryUpdate` | `{ diff, plan_id }` | (none) | every change to WM |
 | `HippoRetrieval` | `{ query, episode_ids[], scores[] }` | `Observation` | baseline auto-retrieval |
 | `AmygdalaReadout` | `{ readout_kind: Input \| Candidate(idx), valence, arousal, novelty, interrupt_strength, rnd_loss, state_hash }` | `Observation` (input) or `PlannerProposal` (candidate) | scalar readout from continuously-running trunk |

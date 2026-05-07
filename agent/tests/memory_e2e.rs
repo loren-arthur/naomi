@@ -93,6 +93,7 @@ impl Planner for ConsolidationPlanner {
             return Ok(ChatCompletionResponse {
                 text: body.to_string(),
                 structured: None,
+                tool_calls: Vec::new(),
                 usage: Usage::default(),
             });
         }
@@ -102,6 +103,7 @@ impl Planner for ConsolidationPlanner {
         Ok(ChatCompletionResponse {
             text: "(stub) prior conversation pending; nothing lost.".to_string(),
             structured: None,
+            tool_calls: Vec::new(),
             usage: Usage::default(),
         })
     }
@@ -245,7 +247,7 @@ impl AmygdalaTrunk for ScriptedAmygdala {
                     novelty: 0.0,
                     interrupt_strength: 0.0,
                 }),
-            ReadoutKind::Candidate { .. } => AmygdalaSignal {
+            ReadoutKind::Candidate { .. } | ReadoutKind::Outcome => AmygdalaSignal {
                 valence: 0.0,
                 arousal: 0.0,
                 novelty: 0.0,
@@ -365,6 +367,7 @@ async fn consolidation_writes_event_and_updates_index() {
     let mut wm = WorkingMemory::default();
     let mut bus = NeuromodBus::default();
     let tools = ToolRegistry::new();
+    let (jobs, _job_completions) = naomi_orchestrator::JobRegistry::new();
     let mut sensors: Vec<Box<dyn Sensor>> = Vec::new();
 
     let mut ctx = PumpCtx {
@@ -379,6 +382,7 @@ async fn consolidation_writes_event_and_updates_index() {
         bus: &mut bus,
         hippo: &mut hippo,
         tools: &tools,
+        jobs: &jobs,
         thread_id: Some(thread),
         adapter_id: None,
         sensors: &mut sensors,
@@ -461,13 +465,38 @@ async fn episode_boundary_progression() {
         ..Default::default()
     };
 
+    // Each cycle now takes two `Input` readouts: an anchor right before
+    // consuming the bundle, and a per-obs after-readout. `input_signal`
+    // (used by boundary detection) is the last after-readout, so the
+    // boundary-relevant entries are at indices 1, 3, 5.
     let signals = vec![
+        // cycle 1 — anchor, then after (same; nothing is happening yet)
         AmygdalaSignal {
             valence: 0.0,
             arousal: 0.1,
             novelty: 0.0,
             interrupt_strength: 0.0,
         },
+        AmygdalaSignal {
+            valence: 0.0,
+            arousal: 0.1,
+            novelty: 0.0,
+            interrupt_strength: 0.0,
+        },
+        // cycle 2 — small Δ, SoftCoalesce
+        AmygdalaSignal {
+            valence: 0.0,
+            arousal: 0.1,
+            novelty: 0.0,
+            interrupt_strength: 0.0,
+        },
+        AmygdalaSignal {
+            valence: 0.02,
+            arousal: 0.11,
+            novelty: 0.0,
+            interrupt_strength: 0.0,
+        },
+        // cycle 3 — big +Δvalence, HardValence
         AmygdalaSignal {
             valence: 0.02,
             arousal: 0.11,
@@ -485,17 +514,18 @@ async fn episode_boundary_progression() {
 
     let config = make_config(&dir, tunables);
     // Boundaries test runs the full wake cycle, which calls the planner.
-    // Use the orchestrator's StubPlanner which returns the parseable
-    // <plan> format the cycle expects.
+    // Use the orchestrator's StubPlanner which emits hermes-format native
+    // tool_calls the cycle dispatches via `parse_native_tool_calls`.
     let planner = StubPlanner::new();
     let embedder = HashEmbedder { dim: 8 };
     let mut wm = WorkingMemory::default();
     let mut bus = NeuromodBus::default();
     let mut hippo = InMemoryHippocampus::new(8);
-    // StubPlanner emits a `<user_message>` step; register the tool so
+    // StubPlanner emits a `user_message` tool call; register the tool so
     // the executor can dispatch it.
     let mut tools = ToolRegistry::new();
     tools.register(Arc::new(UserMessageTool::default()));
+    let (jobs, _job_completions) = naomi_orchestrator::JobRegistry::new();
 
     use naomi_trace::{Observation, Sensitivity};
 
@@ -512,6 +542,7 @@ async fn episode_boundary_progression() {
             bus: &mut bus,
             hippo: &mut hippo,
             tools: &tools,
+            jobs: &jobs,
             thread_id: None,
             adapter_id: None,
             tui_bus: None,
@@ -523,7 +554,7 @@ async fn episode_boundary_progression() {
             source: None,
             sensitivity: Sensitivity::Public,
         };
-        run_cycle(&mut cycle_ctx, obs).await.expect("cycle runs");
+        run_cycle(&mut cycle_ctx, vec![obs]).await.expect("cycle runs");
     }
     trace.fsync().await.unwrap();
     trace.shutdown().await.unwrap();
@@ -588,6 +619,7 @@ impl ReflectionJudge for DivergenceJudge {
         Ok(ChatCompletionResponse {
             text: String::new(),
             structured: Some(body),
+            tool_calls: Vec::new(),
             usage: Usage::default(),
         })
     }
@@ -661,7 +693,6 @@ async fn forge_one_cycle_trace(
         Payload::PlanCommit(naomi_trace::PlanCommit {
             plan: naomi_trace::Plan {
                 plan_id: naomi_trace::PlanId::new(),
-                goal: "say hi".into(),
                 steps: vec![],
                 parent: None,
             },
@@ -743,6 +774,7 @@ async fn reflection_emits_judgment_divergence() {
         supervisor: None,
         thread_id: None,
         cycle_id: CycleId::new(),
+        personality: "",
     };
 
     let stats = sleep::run(&mut ctx).await.expect("sleep runs");
@@ -870,6 +902,7 @@ impl ReflectionJudge for EligibilityJudge {
         Ok(ChatCompletionResponse {
             text: String::new(),
             structured: Some(body),
+            tool_calls: Vec::new(),
             usage: Usage::default(),
         })
     }
@@ -954,7 +987,6 @@ async fn forge_two_cycle_trace_for_eligibility(
             Payload::PlanCommit(naomi_trace::PlanCommit {
                 plan: naomi_trace::Plan {
                     plan_id: naomi_trace::PlanId::new(),
-                    goal: "g".into(),
                     steps: vec![],
                     parent: None,
                 },
@@ -1043,7 +1075,10 @@ async fn eligibility_filters_shy_and_populates_sleep_cycle_end() {
         replay_priority_floor: 0.0,
         // Cap at one batch so the judge labels each commit exactly
         // once; otherwise multi-batch runs label both commits per batch
-        // and the eligible/ineligible counts double.
+        // and the eligible/ineligible counts double. The cap is only
+        // honored in IncrementalOnly mode — Full (the default) lifts
+        // it. This test isn't testing batch-cap semantics, so opt out.
+        reflection_mode: naomi_orchestrator::config::ReflectionMode::IncrementalOnly,
         reflection_batch_cap: 1,
         // Single primary per batch + one context episode; the judge's
         // two labels target events in both cycles, so both must be
@@ -1074,6 +1109,7 @@ async fn eligibility_filters_shy_and_populates_sleep_cycle_end() {
         supervisor: None,
         thread_id: None,
         cycle_id: CycleId::new(),
+        personality: "",
     };
 
     let stats = sleep::run(&mut ctx).await.expect("sleep runs");

@@ -77,6 +77,7 @@ impl ReflectionJudge for PromptScrapingJudge {
         Ok(ChatCompletionResponse {
             text: String::new(),
             structured: Some(body),
+            tool_calls: Vec::new(),
             usage: Usage::default(),
         })
     }
@@ -108,8 +109,16 @@ async fn sleep_runs_real_trainer_subprocess_in_mock_mode() {
     };
 
     let src = Path::new(REPO).join("naomi-data");
-    if !src.join("events").exists() {
+    let events_dir = src.join("events");
+    if !events_dir.exists() {
         eprintln!("skipping: no captured trace at {}", src.display());
+        return;
+    }
+    let has_files = std::fs::read_dir(&events_dir)
+        .map(|mut rd| rd.next().is_some())
+        .unwrap_or(false);
+    if !has_files {
+        eprintln!("skipping: captured trace dir empty");
         return;
     }
 
@@ -145,6 +154,7 @@ async fn sleep_runs_real_trainer_subprocess_in_mock_mode() {
         supervisor: None,
         thread_id: None,
         cycle_id: this_cycle,
+        personality: "",
     };
 
     let stats = sleep::run(&mut ctx).await.expect("sleep cycle runs");

@@ -8,7 +8,7 @@ Small mutable state held across wake cycles. The planner's input context for eac
 
 ```rust
 struct WorkingMemory {
-    current_observation: Option<Observation>,
+    current_observations: Vec<Observation>,  // bundle for the current tick
     active_plan: Option<Plan>,             // structured: goal + steps with reasons
     cursor: usize,                         // index of the next step to execute
     recent_outcomes: VecDeque<String>,     // bounded ring of outcome text
@@ -65,10 +65,11 @@ WM is updated by the orchestrator in response to events. The planner does not wr
 
 | Trigger | Effect |
 |---|---|
-| `Observation` arrives | `current_observation` set; baseline retrieval inserts new `RetrievedSlot`s; new turn appended to `conversation` |
+| Tick begins | `current_observations` cleared; the cycle pushes every observation in this tick's bundle (chat lines, clock heartbeats, tool results, process-status snapshots) |
+| `Observation` arrives | appended to `current_observations`; baseline retrieval inserts new `RetrievedSlot`s; chat-channel turns append to `conversation` |
 | `PlanCommit` | `active_plan` set to the committed Plan; `cursor` reset to 0 |
 | `ExecutorResult` | `cursor` incremented; outcome text appended to `recent_outcomes`; if `cursor == active_plan.steps.len()`, plan is exhausted (next observation engages the planner) |
-| `Nap` | `active_plan` cleared, `retrieved` cleared, `recent_outcomes` cleared, `conversation` cleared. `current_observation` cleared. Long-term stores (hippocampus, trace) untouched. |
+| `Nap` | `active_plan` cleared, `retrieved` cleared, `recent_outcomes` cleared, `conversation` cleared. `current_observations` cleared. Long-term stores (hippocampus, trace) untouched. |
 | Cycle tick | `retrieved` scores updated (see below); sub-floor slots dropped; bounded buffers trim |
 
 Every change emits a `WorkingMemoryUpdate` trace event with the diff. The amygdala's trunk consumes those events like any other, so WM evolution is implicit in the amygdala's continuous state.
@@ -83,7 +84,7 @@ on insert from hippocampus retrieval:
 
 each cycle tick:
     score *= DECAY_BASE
-    if similarity(slot.content, current_observation) > RELEVANCE_THRESHOLD:
+    if any obs in current_observations: similarity(slot.content, obs) > RELEVANCE_THRESHOLD:
         score = max(score, RELEVANCE_BOOST)
 
 retain slots where score > FLOOR; drop the rest
@@ -95,7 +96,7 @@ The amygdala's valence at the moment of insertion seeds the score — items surf
 
 When the planner composes its context, the orchestrator renders WM into text:
 
-- `current_observation.text` (or full structured form per channel)
+- `current_observations` rendered as a list — one line per observation in this tick's bundle, with channel and text/outcome (the planner sees the whole bundle in a single call, not one call per observation)
 - `active_plan` rendered as: goal + numbered steps with reason + expected outcome each, with the cursor marked
 - `recent_outcomes` joined as recent-history text
 - `retrieved[*].content` joined as retrieved-context text — `score` is not rendered

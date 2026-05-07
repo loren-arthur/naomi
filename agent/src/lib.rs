@@ -10,18 +10,26 @@
 //! all be iterated by adding new trait impls without touching the cycle
 //! or the pump.
 
+pub mod bash;
 pub mod config;
 pub mod cycle;
+pub mod deep_recall;
 pub mod dev_stubs;
+pub mod edit_file;
 pub mod executor;
 pub mod hippocampus;
+pub mod ipc;
+pub mod job_registry;
 pub mod lifecycle;
 pub mod lifecycle_tools;
+pub mod list_files;
 pub mod neuromod;
-pub mod parser;
+pub mod pip_install;
 pub mod prompts;
 pub mod pump;
+pub mod python_tool;
 pub mod read_doc;
+pub mod read_file;
 pub mod recovery;
 pub mod render;
 pub mod sensor;
@@ -29,21 +37,43 @@ pub mod cfg;
 pub mod sleep;
 pub mod supervisor;
 pub mod tui;
+pub mod tui_client;
+pub mod worker;
 pub mod working_memory;
+pub mod write_file;
 
+pub use bash::BashTool;
 pub use config::{Config, OrchestratorError, Tunables};
 pub use cycle::{CycleCtx, run_cycle};
-pub use executor::{Tool, ToolError, ToolKind, ToolRegistry, UserMessageTool};
+pub use deep_recall::DeepRecallTool;
+pub use edit_file::EditFileTool;
+pub use executor::{
+    KillJobTool, Tool, ToolError, ToolKind, ToolRegistry, UserMessageTool, extract_reason,
+    tool_def_for,
+};
 pub use hippocampus::{Hippocampus, HippoEpisode, HippoHit, InMemoryHippocampus};
+pub use ipc::IpcSensor;
+pub use job_registry::{JobCompletion, JobRegistry, JobSnapshot, StepRef};
 pub use lifecycle::{LifecycleHandle, LifecycleSignal};
-pub use lifecycle_tools::{StartSleepTool, TakeNapTool, WaitTool};
+pub use lifecycle_tools::{StartSleepTool, TakeNapTool};
+pub use list_files::ListFilesTool;
+pub use pip_install::PipInstallTool;
 pub use neuromod::NeuromodBus;
 pub use prompts::Prompts;
 pub use pump::{PumpCtx, run_pump};
+pub use python_tool::PythonTool;
 pub use read_doc::ReadDocChunkTool;
-pub use sensor::{ClockSensor, Sensor, SensorError, StdinChat};
+pub use read_file::ReadFileTool;
+pub use sensor::{
+    ClockSensor, ProcessStatusSensor, Sensor, SensorError, StdinChat, ToolResultSensor,
+};
 pub use tui::{
     AmygdalaEntry, BusUserMessageTool, ExecutorEntry, PlanSnapshot, TappedPlanner, TuiBus,
     TuiSensor, run_tui, tui_layer,
 };
-pub use working_memory::{Conversation, RetrievedSlot, WorkingMemory};
+pub use worker::{
+    PythonRemoteTool, RemoteTool, RemoteToolDescriptor, WorkerHandle, default_worker_socket_path,
+    run_worker,
+};
+pub use working_memory::{Conversation, RetrievedSlot, StepState, WorkingMemory};
+pub use write_file::WriteFileTool;

@@ -7,6 +7,9 @@ dependencies = [
     # Always required: read trace JSONL, write adapter checkpoints,
     # talk JSON to the orchestrator subprocess wrapper.
     "pydantic>=2.7.0",
+    # POST amygdala-head training samples to the amygdala service's
+    # /v1/train endpoint at sleep time.
+    "httpx>=0.27.0",
 ]
 
 [project.optional-dependencies]
@@ -33,6 +36,7 @@ dev = [
 
 [project.scripts]
 naomi-trainer = "naomi_trainer.cli:main"
+naomi-merge = "naomi_trainer.merge_and_quantize:main"
 
 [build-system]
 requires = ["setuptools>=68", "wheel"]

@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
 
-use naomi_trace::{EntityRef, EpisodeId, RelationRef, ThreadId};
+use naomi_trace::{EntityRef, EpisodeId, EventId, RelationRef, ThreadId};
 
 #[derive(Clone, Debug)]
 pub struct HippoEpisode {
@@ -34,6 +34,11 @@ pub struct HippoEpisode {
     pub entities: Vec<EntityRef>,
     /// Inter-entity relations within this episode.
     pub relations: Vec<RelationRef>,
+    /// Trace event id of the original `HippoWrite` that durably recorded
+    /// this episode. Used as `parent_id` for back-fill annotations
+    /// (`HippoConsolidation`, `HippoRetrievalAnnotation`) so they
+    /// link cleanly to the source write in the trace.
+    pub original_hippo_write_id: Option<EventId>,
 }
 
 impl HippoEpisode {
@@ -57,6 +62,7 @@ impl HippoEpisode {
             replay_priority,
             entities: Vec::new(),
             relations: Vec::new(),
+            original_hippo_write_id: None,
         }
     }
 }
@@ -157,6 +163,13 @@ pub struct InMemoryHippocampus {
     /// and by `update_summary_and_tags` (which is what nap consolidation
     /// calls).
     entity_index: HashMap<String, HashSet<EpisodeId>>,
+    /// `α` in the salience bias `1 + α · tanh(|replay_priority|)` applied
+    /// post-cosine and post-RRF. `0.0` disables the bias (the previous
+    /// behavior). Bounded multiplier so high-salience episodes lift but
+    /// can't drown out semantically-relevant retrieval. The `abs` makes
+    /// the bias symmetric in valence: strongly-negative episodes lift the
+    /// same as strongly-positive ones (salience = magnitude, not polarity).
+    salience_weight: f32,
 }
 
 impl InMemoryHippocampus {
@@ -165,7 +178,26 @@ impl InMemoryHippocampus {
             dim,
             episodes: Vec::new(),
             entity_index: HashMap::new(),
+            salience_weight: 0.0,
         }
+    }
+
+    /// Builder: set the salience-bias `α`. See `salience_weight` field.
+    pub fn with_salience_weight(mut self, alpha: f32) -> Self {
+        self.salience_weight = alpha;
+        self
+    }
+
+    fn salience_multiplier(&self, priority: f32) -> f32 {
+        1.0 + self.salience_weight * priority.abs().tanh()
+    }
+
+    fn priority_for(&self, episode_id: EpisodeId) -> f32 {
+        self.episodes
+            .iter()
+            .find(|ep| ep.episode_id == episode_id)
+            .map(|ep| ep.replay_priority)
+            .unwrap_or(0.0)
     }
 
     fn rebuild_entity_index_for(&mut self, episode_id: EpisodeId) {
@@ -274,7 +306,10 @@ impl Hippocampus for InMemoryHippocampus {
         let mut scored: Vec<(f32, &HippoEpisode)> = self
             .episodes
             .iter()
-            .map(|ep| (cosine(query, &ep.embedding), ep))
+            .map(|ep| {
+                let raw = cosine(query, &ep.embedding);
+                (raw * self.salience_multiplier(ep.replay_priority), ep)
+            })
             .collect();
         scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
         Ok(scored
@@ -336,10 +371,13 @@ impl Hippocampus for InMemoryHippocampus {
 
         let mut fused: Vec<HippoHit> = combined
             .into_iter()
-            .map(|(episode_id, (score, summary))| HippoHit {
-                episode_id,
-                score,
-                summary,
+            .map(|(episode_id, (score, summary))| {
+                let priority = self.priority_for(episode_id);
+                HippoHit {
+                    episode_id,
+                    score: score * self.salience_multiplier(priority),
+                    summary,
+                }
             })
             .collect();
         fused.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
@@ -442,6 +480,7 @@ mod tests {
                 })
                 .collect(),
             relations: Vec::new(),
+            original_hippo_write_id: None,
         }
     }
 
@@ -518,6 +557,60 @@ mod tests {
             .unwrap();
         assert!(updated);
         assert!(hippo.entity_index.get("loren").unwrap().contains(&a));
+    }
+
+    #[tokio::test]
+    async fn salience_weight_lifts_high_priority_over_closer_vector_match() {
+        // Two episodes: `near` is a closer cosine match but low priority;
+        // `salient` is slightly worse on cosine but high priority. With
+        // `salience_weight = 0` `near` wins; with a strong weight the
+        // bounded multiplier flips the order.
+        let near = EpisodeId::new();
+        let salient = EpisodeId::new();
+        let build = |alpha: f32| async move {
+            let mut hippo = InMemoryHippocampus::new(2).with_salience_weight(alpha);
+            let mut ep_near = episode(near, vec![1.0, 0.0], vec![]);
+            ep_near.replay_priority = 0.0;
+            let mut ep_salient = episode(salient, vec![0.95, 0.31], vec![]);
+            ep_salient.replay_priority = 2.0;
+            hippo.write(ep_near).await.unwrap();
+            hippo.write(ep_salient).await.unwrap();
+            hippo
+        };
+
+        let neutral = build(0.0).await;
+        let hits = neutral.retrieve(&[1.0, 0.0], 2).await.unwrap();
+        assert_eq!(hits[0].episode_id, near, "α=0: cosine wins");
+
+        let weighted = build(0.5).await;
+        let hits = weighted.retrieve(&[1.0, 0.0], 2).await.unwrap();
+        assert_eq!(
+            hits[0].episode_id, salient,
+            "α=0.5: salience bias lifts high-priority episode"
+        );
+    }
+
+    #[tokio::test]
+    async fn salience_bias_is_symmetric_in_sign() {
+        // Negative priority shouldn't demote below baseline — abs() makes
+        // the bias treat magnitude, not polarity.
+        let mut hippo = InMemoryHippocampus::new(2).with_salience_weight(0.5);
+        let neg = EpisodeId::new();
+        let zero = EpisodeId::new();
+        let mut ep_neg = episode(neg, vec![1.0, 0.0], vec![]);
+        ep_neg.replay_priority = -1.0;
+        let mut ep_zero = episode(zero, vec![1.0, 0.0], vec![]);
+        ep_zero.replay_priority = 0.0;
+        hippo.write(ep_neg).await.unwrap();
+        hippo.write(ep_zero).await.unwrap();
+
+        let hits = hippo.retrieve(&[1.0, 0.0], 2).await.unwrap();
+        let neg_score = hits.iter().find(|h| h.episode_id == neg).unwrap().score;
+        let zero_score = hits.iter().find(|h| h.episode_id == zero).unwrap().score;
+        assert!(
+            neg_score >= zero_score,
+            "negative priority should not demote: neg={neg_score} zero={zero_score}"
+        );
     }
 
     #[tokio::test]

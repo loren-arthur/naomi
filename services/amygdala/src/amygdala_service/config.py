@@ -38,6 +38,26 @@ class Settings:
     rnd_train: bool
     rnd_lr: float
 
+    # Sleep-time supervised training of valence/arousal/interrupt heads.
+    # Heads are random-init at first wake and stay shape-correct only;
+    # `/v1/train` runs Adam steps against reflection-emitted labels.
+    heads_lr: float
+    # Sleep-time fine-tune of the trunk itself. Joint backward through
+    # the trunk + heads on each labeled training sample. Set to 0.0 to
+    # freeze the trunk and train heads only (the pre-joint behavior).
+    # Smaller than `heads_lr` because the trunk has 6+ orders of
+    # magnitude more parameters than the heads.
+    trunk_lr: float
+    # Shrink-and-perturb cadence: every N successful trunk-train cycles,
+    # scale all trunk params by `shrink_alpha` and add Gaussian noise
+    # scaled by `perturb_sigma_mult * per_param_std`. Combats plasticity
+    # loss / drift collapse from repeated single-task fine-tunes. 0 to
+    # disable. Conservative defaults — there's no eval gate, so violent
+    # perturbations would degrade Naomi visibly between cycles.
+    shrink_perturb_every_n: int
+    shrink_alpha: float
+    perturb_sigma_mult: float
+
     @classmethod
     def from_env(cls) -> "Settings":
         return cls(
@@ -58,6 +78,15 @@ class Settings:
             w_novelty=float(os.environ.get("NAOMI_AMYG_W_NOVELTY", "0.2")),
             rnd_train=_env_bool("NAOMI_AMYG_RND_TRAIN", True),
             rnd_lr=float(os.environ.get("NAOMI_AMYG_RND_LR", "1e-4")),
+            heads_lr=float(os.environ.get("NAOMI_AMYG_HEADS_LR", "1e-3")),
+            trunk_lr=float(os.environ.get("NAOMI_AMYG_TRUNK_LR", "1e-5")),
+            shrink_perturb_every_n=int(
+                os.environ.get("NAOMI_AMYG_SHRINK_PERTURB_EVERY_N", "10")
+            ),
+            shrink_alpha=float(os.environ.get("NAOMI_AMYG_SHRINK_ALPHA", "0.95")),
+            perturb_sigma_mult=float(
+                os.environ.get("NAOMI_AMYG_PERTURB_SIGMA_MULT", "0.001")
+            ),
         )
 
 

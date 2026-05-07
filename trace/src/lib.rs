@@ -61,6 +61,10 @@ id_newtype!(
 );
 id_newtype!(PlanId, "Identifies a plan committed to working memory.");
 id_newtype!(EpisodeId, "Identifies a hippocampus episode.");
+id_newtype!(
+    JobId,
+    "Identifies a managed async tool job tracked in the executor's process registry."
+);
 
 /// Sensitivity tag set at sensor time and propagated through derivative events
 /// via `parent_id`. See `docs/wake/trace.md` § Privacy.

@@ -84,6 +84,7 @@ impl ReflectionJudge for PromptScrapingJudge {
         Ok(ChatCompletionResponse {
             text: String::new(),
             structured: Some(body),
+            tool_calls: Vec::new(),
             usage: Usage::default(),
         })
     }
@@ -107,8 +108,16 @@ async fn copy_trace(src: &Path, dst: &Path) {
 #[tokio::test]
 async fn sleep_runs_against_real_trace() {
     let src = Path::new("/home/loren/repo/naomi/naomi-data");
-    if !src.join("events").exists() {
+    let events_dir = src.join("events");
+    if !events_dir.exists() {
         eprintln!("no captured trace; skipping smoke test");
+        return;
+    }
+    let has_files = std::fs::read_dir(&events_dir)
+        .map(|mut rd| rd.next().is_some())
+        .unwrap_or(false);
+    if !has_files {
+        eprintln!("captured trace dir empty; skipping smoke test");
         return;
     }
 
@@ -142,6 +151,7 @@ async fn sleep_runs_against_real_trace() {
         supervisor: None,
         thread_id: None,
         cycle_id: CycleId::new(),
+        personality: "",
     };
 
     let stats = sleep::run(&mut ctx).await.expect("sleep cycle runs");

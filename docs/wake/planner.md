@@ -21,7 +21,7 @@ The slow, expensive, smart component. Produces candidate actions, selects among 
 - `WorkingMemory` (active plan, recent trajectory, planner self-notes).
 - Retrieved episodes from hippocampus (baseline auto-retrieval, top-K).
 - `AmygdalaSignal` on input (with arousal conditioning).
-- `NeuromodSnapshot` (`arousal` → temperature; `tonic_reward` → time horizon).
+- `NeuromodSnapshot` (`arousal` → temperature).
 - On retry: prior `PlannerProposal` + `Interrupt` events from this same cycle.
 
 ## Outputs

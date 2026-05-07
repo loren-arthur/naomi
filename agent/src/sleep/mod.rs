@@ -26,12 +26,45 @@ pub mod training;
 use std::path::Path;
 
 use naomi_inference::{NaomiId, ReflectionJudge};
-use naomi_trace::{CycleId, ThreadId, TraceWriter, event::Clock};
+use naomi_trace::{
+    CycleId, Event, Payload, SleepPhase as SleepPhaseEvent,
+    SleepPhaseStatus, ThreadId, TraceWriter, event::Clock,
+};
 
 use crate::config::Tunables;
 use crate::hippocampus::Hippocampus;
 use crate::sleep::training::TrainingMode;
 use crate::supervisor::Supervisor;
+
+/// Emit a `SleepPhase` event under the parent sleep cycle. Best-effort:
+/// we log on failure but don't propagate, since dropping a TUI marker
+/// must never abort the underlying sleep work.
+pub(crate) async fn emit_phase(
+    trace: &TraceWriter,
+    clock: &Clock,
+    cycle_id: CycleId,
+    thread_id: Option<ThreadId>,
+    phase: &str,
+    head: Option<&str>,
+    status: SleepPhaseStatus,
+    note: Option<String>,
+) {
+    let ev = Event::new(
+        clock,
+        cycle_id,
+        None,
+        thread_id,
+        Payload::SleepPhase(SleepPhaseEvent {
+            phase: phase.to_string(),
+            head: head.map(str::to_string),
+            status,
+            note,
+        }),
+    );
+    if let Err(e) = trace.write(ev).await {
+        tracing::warn!(error = %e, phase = phase, "sleep: failed to write SleepPhase event");
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum SleepError {
@@ -89,6 +122,9 @@ pub struct SleepCtx<'a, J: ?Sized, H> {
     /// `SleepCycleStart` event under this id and will emit the matching
     /// `SleepCycleEnd` after we return.
     pub cycle_id: CycleId,
+    /// Naomi's personality, threaded into the reflection system prompt
+    /// so hindsight labels carry her stance. `""` skips the prepend.
+    pub personality: &'a str,
 }
 
 /// Run the full sleep pipeline (reflection → training → SHY) end-to-end.
@@ -129,9 +165,73 @@ where
     J: ReflectionJudge + ?Sized,
     H: Hippocampus,
 {
+    emit_phase(
+        ctx.trace,
+        ctx.clock,
+        ctx.cycle_id,
+        ctx.thread_id,
+        "reflection",
+        None,
+        SleepPhaseStatus::Start,
+        None,
+    )
+    .await;
+    let result = run_reflection_phase_inner(ctx).await;
+    let (status, note) = match &result {
+        Ok(s) => (
+            SleepPhaseStatus::EndOk,
+            Some(format!(
+                "batches={} labels={} prefs={}",
+                s.batches, s.outcome_labels, s.preferences
+            )),
+        ),
+        Err(e) => (SleepPhaseStatus::EndErr, Some(e.to_string())),
+    };
+    emit_phase(
+        ctx.trace,
+        ctx.clock,
+        ctx.cycle_id,
+        ctx.thread_id,
+        "reflection",
+        None,
+        status,
+        note,
+    )
+    .await;
+    result
+}
+
+async fn run_reflection_phase_inner<J, H>(
+    ctx: &mut SleepCtx<'_, J, H>,
+) -> Result<reflection::ReflectionStats, SleepError>
+where
+    J: ReflectionJudge + ?Sized,
+    H: Hippocampus,
+{
     let events = replay::load_events(ctx.data_dir).await?;
-    let episodes = replay::build_episodes(events);
-    let cfg = replay::SamplerConfig::from_tunables(ctx.tunables);
+    let mode = ctx.tunables.reflection_mode;
+    // Compute the IncrementalOnly cutoff from raw events before
+    // build_episodes drops sleep-only cycles.
+    let cutoff = match mode {
+        crate::config::ReflectionMode::IncrementalOnly => {
+            replay::last_sleep_cutoff(&events)
+        }
+        crate::config::ReflectionMode::Full => None,
+    };
+    let episodes_all = replay::build_episodes(events);
+    let episodes = match mode {
+        crate::config::ReflectionMode::Full => episodes_all,
+        crate::config::ReflectionMode::IncrementalOnly => {
+            replay::filter_since(episodes_all, cutoff)
+        }
+    };
+    let mut cfg = replay::SamplerConfig::from_tunables(ctx.tunables);
+    if matches!(mode, crate::config::ReflectionMode::Full) {
+        // Full mode: no per-sleep cap. Each substantive cycle becomes a
+        // primary so the new dataset reflects current-Naomi's judgment
+        // of her entire history.
+        cfg.batch_cap = usize::MAX;
+    }
     let batches = replay::sample(episodes, cfg);
 
     let reflector = reflection::Reflector {
@@ -142,6 +242,15 @@ where
         thread_id: ctx.thread_id,
         rpe_train_floor: ctx.tunables.rpe_train_floor,
         valence_train_floor: ctx.tunables.valence_train_floor,
+        budget: reflection::BudgetPolicy {
+            token_budget: ctx.tunables.batch_token_budget,
+            truncation_chars: ctx.tunables.event_truncation_chars,
+            truncation_min_chars: ctx.tunables.event_truncation_min_chars,
+        },
+        personality: ctx.personality,
+        // Parent sleep cycle id so per-batch SleepProgress markers
+        // group with the surrounding reflection phase in the TUI.
+        sleep_cycle_id: ctx.cycle_id,
     };
     let stats = reflector.run(batches).await?;
     // Flush so downstream phases (training, SHY) see what we wrote.
@@ -166,8 +275,53 @@ where
     J: ?Sized,
     H: Hippocampus,
 {
+    emit_phase(
+        ctx.trace,
+        ctx.clock,
+        ctx.cycle_id,
+        ctx.thread_id,
+        "training",
+        None,
+        SleepPhaseStatus::Start,
+        None,
+    )
+    .await;
+    let result = run_training_phase_inner(ctx, reflection_stats).await;
+    let (status, note) = match &result {
+        Ok(s) => (
+            SleepPhaseStatus::EndOk,
+            Some(format!(
+                "dispatched={} succeeded={}",
+                s.jobs_dispatched, s.jobs_succeeded
+            )),
+        ),
+        Err(e) => (SleepPhaseStatus::EndErr, Some(e.to_string())),
+    };
+    emit_phase(
+        ctx.trace,
+        ctx.clock,
+        ctx.cycle_id,
+        ctx.thread_id,
+        "training",
+        None,
+        status,
+        note,
+    )
+    .await;
+    result
+}
+
+async fn run_training_phase_inner<J, H>(
+    ctx: &mut SleepCtx<'_, J, H>,
+    reflection_stats: &reflection::ReflectionStats,
+) -> Result<training::TrainingStats, SleepError>
+where
+    J: ?Sized,
+    H: Hippocampus,
+{
     let t_cfg = training::TrainingConfig {
         mode: ctx.training_mode.clone(),
+        merge: training::MergeMode::from_env(),
         ..training::TrainingConfig::default()
     };
 
@@ -195,6 +349,21 @@ where
 
     if needs_planner_pause {
         if let Some(sup) = ctx.supervisor.as_deref_mut() {
+            // If the merge produced a fresh GGUF, point the planner at
+            // it before restart so wake-time inference uses the newly
+            // trained weights. The merge itself is opt-in (MergeMode::
+            // Enabled); when disabled, planner_gguf is None and we just
+            // restart against the same GGUF.
+            if let Ok(s) = result.as_ref() {
+                if let Some(path) = &s.planner_gguf {
+                    let swapped = sup.set_planner_model_path(path);
+                    tracing::info!(
+                        path = %path.display(),
+                        swapped = swapped,
+                        "supervisor: planner model path updated to merged GGUF",
+                    );
+                }
+            }
             // Always try to bring the planner back, even if training
             // errored — leaving wake-side without a planner is worse
             // than the original training failure.
@@ -226,6 +395,49 @@ where
 /// SHY decay phase only. Reads the latest trace from disk so any
 /// reflection-emitted labels are visible for the reinforcement bump.
 pub async fn run_shy_phase<J, H>(
+    ctx: &mut SleepCtx<'_, J, H>,
+) -> Result<shy::ShyStats, SleepError>
+where
+    J: ?Sized,
+    H: Hippocampus,
+{
+    emit_phase(
+        ctx.trace,
+        ctx.clock,
+        ctx.cycle_id,
+        ctx.thread_id,
+        "shy",
+        None,
+        SleepPhaseStatus::Start,
+        None,
+    )
+    .await;
+    let result = run_shy_phase_inner(ctx).await;
+    let (status, note) = match &result {
+        Ok(s) => (
+            SleepPhaseStatus::EndOk,
+            Some(format!(
+                "decayed={} reinforced={}",
+                s.episodes_decayed, s.episodes_reinforced
+            )),
+        ),
+        Err(e) => (SleepPhaseStatus::EndErr, Some(e.to_string())),
+    };
+    emit_phase(
+        ctx.trace,
+        ctx.clock,
+        ctx.cycle_id,
+        ctx.thread_id,
+        "shy",
+        None,
+        status,
+        note,
+    )
+    .await;
+    result
+}
+
+async fn run_shy_phase_inner<J, H>(
     ctx: &mut SleepCtx<'_, J, H>,
 ) -> Result<shy::ShyStats, SleepError>
 where

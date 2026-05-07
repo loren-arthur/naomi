@@ -25,7 +25,7 @@ There is **no validate-and-deploy gate**. New weights deploy unconditionally. Sl
 
 | Head | Loss | Data | Method |
 |---|---|---|---|
-| **Planner DPO** | Direct preference optimization over `PreferencePair` events from reflection — preferences are over whole `Plan` objects (goal + steps + reasons), so the planner learns to *justify well*, not only to act well | `self_preferences` from this cycle's reflections | DPO on a LoRA adapter; full base-model fine-tune is too expensive |
+| **Planner DPO** | Direct preference optimization over `PreferencePair` events from reflection — preferences are over assistant-turn emissions (sequences of `<tool_call>` blocks with their per-step `reason` arguments, plus the model's pre-tool-call `<think>` text), so the planner learns to *justify well*, not only to act well | `self_preferences` from this cycle's reflections | DPO on a LoRA adapter; full base-model fine-tune is too expensive |
 | **Amygdala heads** | Cross-entropy on `(Valence, Novelty, InterruptShouldHaveBeen)` predictions vs reflection-labeled truth; regression on `Arousal` | All `AmygdalaReadout` events (Input + Candidate) with their matching `OutcomeLabel` events | LoRA fine-tune of the amygdala small-LM trunk; supervised heads on top |
 
 ## Per-head jobs (deferred)

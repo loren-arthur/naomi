@@ -56,7 +56,7 @@ struct PreferencePair {
 }
 ```
 
-Both go into the trace as `Reflection` events for downstream consumers — outcome labels feed the trainer's amygdala-head and planner-override jobs; self-preferences feed planner DPO. `GoalProgress` labels also feed the neuromod bus's `tonic_reward` EMA.
+Both go into the trace as `Reflection` events for downstream consumers — outcome labels feed the trainer's amygdala-head and planner-override jobs; self-preferences feed planner DPO.
 
 The preference pair is over **whole Plans** (goal + steps + reasons), not bare actions. This is what trains the planner to *justify well*: a preferred Plan with a better reason for the same action is a valid preference. Naomi learns reasons, not just moves.
 

@@ -55,8 +55,6 @@ This doc is the authoritative list. Per-component docs reference parameters by n
 | `AROUSAL_HALFLIFE` | seconds-to-minutes | Decay time constant; calibrate empirically |
 | `AROUSAL_MAX` | 5.0 | Clamp to prevent runaway |
 | `CONTEXT_PRESSURE_CONCISE` | 0.5 | Above: planner prefers concise outputs |
-| `TONIC_REWARD_BASELINE` | 0.0 | Reset target on nap |
-| `TONIC_REWARD_HALFLIFE` | hours | EMA constant over reflection-emitted goal-progress labels |
 
 ## Planner ([planner.md](wake/planner.md))
 
@@ -111,7 +109,6 @@ No deploy gate, no held-out eval set in v1. New weights deploy unconditionally â
 | Parameter | Starting guess | Notes |
 |---|---|---|
 | `AROUSAL_BASELINE` | 1.0 | Reset target for `arousal` (also defined under Neuromod bus) |
-| `TONIC_REWARD_BASELINE` | 0.0 | Reset target for `tonic_reward` |
 
 ## Calibration approach
 

@@ -24,7 +24,7 @@ use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use crate::amygdala::{AmygdalaTrunk, ReadoutKind, ReadoutResponse, RenderedEvent, SessionId};
 use crate::common::{
     AdapterId, ChatCompletionRequest, ChatCompletionResponse, ChatRole, InferenceError, NaomiId,
-    Usage,
+    ToolCall, ToolDef, Usage,
 };
 use crate::embedder::{EmbedRequest, EmbedResponse, Embedder};
 use crate::planner::Planner;
@@ -112,12 +112,18 @@ struct ChatRequestBody<'a> {
     stop: Vec<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     response_format: Option<ResponseFormat<'a>>,
+    #[serde(skip_serializing_if = "<[ToolDef]>::is_empty")]
+    tools: &'a [ToolDef],
 }
 
 #[derive(Serialize)]
 struct ChatMessageBody<'a> {
     role: &'a str,
     content: &'a str,
+    #[serde(skip_serializing_if = "<[ToolCall]>::is_empty")]
+    tool_calls: &'a [ToolCall],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_call_id: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -148,7 +154,10 @@ struct ChatChoice {
 
 #[derive(Deserialize)]
 struct ChatChoiceMessage {
-    content: String,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<ToolCall>,
 }
 
 #[derive(Default, Deserialize)]
@@ -164,6 +173,7 @@ fn role_str(r: ChatRole) -> &'static str {
         ChatRole::System => "system",
         ChatRole::User => "user",
         ChatRole::Assistant => "assistant",
+        ChatRole::Tool => "tool",
     }
 }
 
@@ -182,12 +192,16 @@ fn build_chat_body<'a>(
         messages.push(ChatMessageBody {
             role: "system",
             content: &req.system,
+            tool_calls: &[],
+            tool_call_id: None,
         });
     }
     for m in &req.messages {
         messages.push(ChatMessageBody {
             role: role_str(m.role),
             content: &m.content,
+            tool_calls: &m.tool_calls,
+            tool_call_id: m.tool_call_id.as_deref(),
         });
     }
 
@@ -208,6 +222,7 @@ fn build_chat_body<'a>(
         max_tokens: req.sampling.max_tokens,
         stop: req.sampling.stop.iter().map(String::as_str).collect(),
         response_format,
+        tools: req.tools.as_slice(),
     }
 }
 
@@ -234,14 +249,16 @@ async fn complete_chat(
 
     let parsed: ChatResponseBody = resp.json().await?;
     let elapsed_ms = started.elapsed().as_millis() as u32;
-    let text = parsed
+    let message = parsed
         .choices
         .into_iter()
         .next()
-        .map(|c| c.message.content)
+        .map(|c| c.message)
         .ok_or_else(|| InferenceError::Schema("no choices in response".into()))?;
+    let text = message.content.unwrap_or_default();
+    let tool_calls = message.tool_calls;
 
-    let structured = if req.response_schema.is_some() {
+    let structured = if req.response_schema.is_some() && !text.is_empty() {
         Some(serde_json::from_str::<Value>(&text)?)
     } else {
         None
@@ -250,6 +267,7 @@ async fn complete_chat(
     Ok(ChatCompletionResponse {
         text,
         structured,
+        tool_calls,
         usage: Usage {
             prompt_tokens: parsed.usage.prompt_tokens,
             completion_tokens: parsed.usage.completion_tokens,
@@ -539,11 +557,9 @@ mod tests {
             naomi_id: NaomiId::new(),
             adapter_id: adapter,
             system: "you are naomi".into(),
-            messages: vec![ChatMessage {
-                role: ChatRole::User,
-                content: "hi".into(),
-            }],
+            messages: vec![ChatMessage::user("hi")],
             response_schema: schema,
+            tools: Vec::new(),
             sampling: SamplingConfig::default(),
         }
     }

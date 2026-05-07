@@ -24,3 +24,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ratatui = "0.29"
 crossterm = "0.28"
 toml = "0.8"
+axum = "0.8"
+tower-http = { version = "0.6", features = ["trace"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+futures = "0.3"

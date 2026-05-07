@@ -13,13 +13,15 @@ use async_trait::async_trait;
 use naomi_inference::{
     AmygdalaTrunk, ChatCompletionRequest, ChatCompletionResponse, EmbedRequest, EmbedResponse,
     Embedder, InferenceError, NaomiId, Planner, ReadoutKind, ReadoutResponse, RenderedEvent,
-    SessionId, Usage,
+    SessionId, ToolCall, ToolCallFunction, Usage,
 };
 use naomi_trace::AmygdalaSignal;
+use uuid::Uuid;
 
-/// Planner that responds to a chat turn by echoing it back via
-/// `user_message`, and otherwise emits a single `<wait/>` step. Output is
-/// shaped to parse cleanly with `crate::parser::parse`.
+/// Planner that responds to a chat turn by echoing it back via a single
+/// `user_message` tool call, and otherwise stays idle (no tool calls).
+/// Emits hermes-format native `tool_calls` on the `ChatCompletionResponse`,
+/// matching what Qwen3 produces in production.
 pub struct StubPlanner;
 
 impl StubPlanner {
@@ -88,40 +90,46 @@ impl Planner for StubPlanner {
                 text: "(stub) Open thread: prior conversation pending; no commitments lost."
                     .to_string(),
                 structured: None,
+                tool_calls: Vec::new(),
                 usage: Usage::default(),
             });
         }
-        let text = match Self::latest_user_turn(&req) {
+        match Self::latest_user_turn(&req) {
             Some(turn) => {
-                // Escape any embedded `</user_message>` so the parser doesn't
-                // see an early close. The parser is content-verbatim so any
-                // accidental `<` in the user's text is fine; only the literal
-                // close tag would confuse it.
-                let safe = turn.replace("</user_message>", "<\\/user_message>");
-                format!(
-                    "I should acknowledge what the user said.\n\n\
-                     <plan goal=\"reply to the user's chat\">\n\
-                     <step reason=\"echo the user's message back so they know I'm here\">\n\
-                     <user_message>(stub) I heard: {safe}</user_message>\n\
-                     </step>\n\
-                     </plan>"
-                )
+                // Build a hermes-format tool call: name + JSON-encoded
+                // arguments string. The cycle's `parse_native_tool_calls`
+                // routes this to the `user_message` tool.
+                let args = serde_json::json!({
+                    "text": format!("(stub) I heard: {turn}"),
+                    "reason": "echo the user's message back so they know I'm here",
+                });
+                let tool_call = ToolCall {
+                    id: format!("call_{}", Uuid::new_v4().simple()),
+                    call_type: "function".into(),
+                    function: ToolCallFunction {
+                        name: "user_message".into(),
+                        arguments: args.to_string(),
+                    },
+                };
+                Ok(ChatCompletionResponse {
+                    text: "I should acknowledge what the user said.".to_string(),
+                    structured: None,
+                    tool_calls: vec![tool_call],
+                    usage: Usage::default(),
+                })
             }
             None => {
-                "Nothing pressing — stay idle.\n\n\
-                 <plan goal=\"idle this tick\">\n\
-                 <step reason=\"no work pending\">\n\
-                 <wait></wait>\n\
-                 </step>\n\
-                 </plan>"
-                    .to_string()
+                // No tool calls = idle. The cycle interprets an empty
+                // tool_calls list as "do nothing this tick" and
+                // re-engages on the next observation.
+                Ok(ChatCompletionResponse {
+                    text: "Nothing pressing — stay idle.".to_string(),
+                    structured: None,
+                    tool_calls: Vec::new(),
+                    usage: Usage::default(),
+                })
             }
-        };
-        Ok(ChatCompletionResponse {
-            text,
-            structured: None,
-            usage: Usage::default(),
-        })
+        }
     }
 
     // upload_adapter / list_adapters: keep the trait's default (returns
@@ -264,47 +272,30 @@ impl AmygdalaTrunk for StubAmygdala {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::executor::ToolRegistry;
-    use crate::executor::UserMessageTool;
-    use crate::lifecycle::LifecycleHandle;
-    use crate::lifecycle_tools::WaitTool;
-    use crate::parser::parse;
-    use naomi_inference::{ChatMessage, ChatRole, SamplingConfig};
-    use std::sync::Arc;
-
-    fn registry() -> ToolRegistry {
-        let mut r = ToolRegistry::new();
-        r.register(Arc::new(UserMessageTool::new()));
-        r.register(Arc::new(WaitTool));
-        let _ = LifecycleHandle::new();
-        r
-    }
+    use naomi_inference::{ChatMessage, SamplingConfig};
 
     #[tokio::test]
-    async fn planner_chat_turn_round_trips_through_parser() {
+    async fn planner_chat_turn_emits_user_message_tool_call() {
         let planner = StubPlanner::new();
         let req = ChatCompletionRequest {
             naomi_id: NaomiId::new(),
             adapter_id: None,
             system: String::new(),
-            messages: vec![ChatMessage {
-                role: ChatRole::User,
-                content: "## conversation\nuser: hello there\n".into(),
-            }],
+            messages: vec![ChatMessage::user("## conversation\nuser: hello there\n")],
             response_schema: None,
+            tools: Vec::new(),
             sampling: SamplingConfig::default(),
         };
         let resp = planner.propose(req).await.unwrap();
-        let parsed = parse(&resp.text, &registry()).expect("parse");
-        assert_eq!(parsed.plan.steps.len(), 1);
-        assert_eq!(parsed.plan.steps[0].action.tool_name, "user_message");
-        let text = parsed.plan.steps[0]
-            .action
-            .args
-            .get("text")
-            .and_then(|v| v.as_str())
-            .unwrap();
+        assert_eq!(resp.tool_calls.len(), 1, "expected one tool call");
+        let tc = &resp.tool_calls[0];
+        assert_eq!(tc.function.name, "user_message");
+        assert_eq!(tc.call_type, "function");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&tc.function.arguments).expect("arguments parse as JSON");
+        let text = parsed.get("text").and_then(|v| v.as_str()).unwrap();
         assert!(text.contains("hello there"), "got: {text}");
+        assert!(parsed.get("reason").and_then(|v| v.as_str()).is_some());
     }
 
     #[tokio::test]
@@ -314,37 +305,35 @@ mod tests {
             naomi_id: NaomiId::new(),
             adapter_id: None,
             system: "You are Naomi, taking a nap. Summarize your working memory.".into(),
-            messages: vec![ChatMessage {
-                role: ChatRole::User,
-                content: "## conversation\nuser: hi\n".into(),
-            }],
+            messages: vec![ChatMessage::user("## conversation\nuser: hi\n")],
             response_schema: None,
+            tools: Vec::new(),
             sampling: SamplingConfig::default(),
         };
         let resp = planner.propose(req).await.unwrap();
         assert!(!resp.text.trim().is_empty());
-        // Should be prose, not the plan tag soup.
-        assert!(!resp.text.contains("<plan"));
-        assert!(!resp.text.contains("</plan>"));
+        // Nap summary path: prose, no tool calls.
+        assert!(resp.tool_calls.is_empty());
     }
 
     #[tokio::test]
-    async fn planner_idle_emits_wait() {
+    async fn planner_idle_emits_no_tool_calls() {
+        // With no user turn in the messages, the stub's idle path emits
+        // pure prose with no tool calls. The cycle treats an empty
+        // tool_calls list as a do-nothing tick and waits for the next
+        // observation.
         let planner = StubPlanner::new();
         let req = ChatCompletionRequest {
             naomi_id: NaomiId::new(),
             adapter_id: None,
             system: String::new(),
-            messages: vec![ChatMessage {
-                role: ChatRole::User,
-                content: "## current observation\nchannel: clock\n".into(),
-            }],
+            messages: vec![ChatMessage::user("## current observation\nchannel: clock\n")],
             response_schema: None,
+            tools: Vec::new(),
             sampling: SamplingConfig::default(),
         };
         let resp = planner.propose(req).await.unwrap();
-        let parsed = parse(&resp.text, &registry()).expect("parse");
-        assert_eq!(parsed.plan.steps[0].action.tool_name, "wait");
+        assert!(resp.tool_calls.is_empty());
     }
 
     #[tokio::test]

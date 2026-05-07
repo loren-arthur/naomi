@@ -31,6 +31,21 @@ pub struct Config {
     pub training_mode: TrainingMode,
 }
 
+/// Reflection scope per sleep. See the doc comment on
+/// `Tunables::reflection_mode`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum ReflectionMode {
+    /// Re-reflect on every substantive wake cycle in the trace each sleep.
+    /// Default — yields a self-consistent training dataset (current-Naomi's
+    /// judgment of her entire history) at the cost of growing per-sleep
+    /// reflection time.
+    #[default]
+    Full,
+    /// Reflect only on cycles produced since the most recent
+    /// `SleepCycleStart`. Cheap; old judgments freeze.
+    IncrementalOnly,
+}
+
 /// The numerical knobs the cycle reads. Defaults are starting guesses; see
 /// `docs/tunables.md`.
 #[derive(Copy, Clone, Debug)]
@@ -39,8 +54,21 @@ pub struct Tunables {
     pub interrupt_threshold: f32,
     /// Cap on planner retries within one cycle.
     pub planner_retry_cap: u32,
+    /// Max output tokens per planner proposal. Must be large enough to
+    /// hold Qwen3's `<think>...</think>` chain-of-thought plus every
+    /// `<tool_call>{...}</tool_call>` block the planner intends to emit
+    /// in one turn — running out mid-emission produces a truncated,
+    /// unparseable proposal. The 1024 default of `SamplingConfig` is too
+    /// small for the wake planner; reflection already uses 4096 and
+    /// that's the right baseline here too.
+    pub planner_max_tokens: u32,
     /// Top-K for baseline hippocampus retrieval per cycle.
     pub retrieval_top_k: usize,
+    /// `α` in the retrieval salience bias `score *= 1 + α · tanh(|priority|)`,
+    /// applied to both cosine and RRF-fused channels in the hippocampus.
+    /// `0.0` disables the bias; `~0.5` is a reasonable starting point —
+    /// modest rank-boundary lift without drowning out semantic match.
+    pub retrieval_salience_weight: f32,
     /// Trace writer's bounded queue size; saturation back-pressures the
     /// cycle rather than dropping events.
     pub trace_queue_capacity: usize,
@@ -61,6 +89,12 @@ pub struct Tunables {
     /// for output). Default 6000 ≈ 24KB of WM ≈ comfortable inside an
     /// 8K-context server.
     pub context_token_budget: u32,
+    /// Cap on the Tier-1 trace ring rendered to the planner as the live
+    /// conversation. Items past the cap drop out of the prompt entirely
+    /// — Naomi has to use `deep_recall` to bring them back. Short by
+    /// design: the bet is small live context + fast recall over giant
+    /// rolling history. Cleared on nap.
+    pub recent_trace_cap: usize,
     /// Sleep replay sampler: primary episodes per reflection batch.
     pub batch_size_primary: usize,
     /// Sleep replay sampler: context episodes per reflection batch.
@@ -70,7 +104,18 @@ pub struct Tunables {
     /// Reflection: downstream cycles included as hindsight context per episode.
     pub hindsight_horizon: usize,
     /// Reflection: cap on batches processed per sleep cycle (cost ceiling).
+    /// Honored only in `IncrementalOnly` mode; `Full` mode lifts it so
+    /// every substantive cycle is reflected on each sleep.
     pub reflection_batch_cap: usize,
+    /// Reflection scope per sleep:
+    /// - `Full` (default): re-reflect on every substantive wake cycle in
+    ///   the trace. The dataset builders take the most-recent
+    ///   `OutcomeLabel`/`PlannerPreference` per subject, so each sleep
+    ///   trains on current-Naomi's judgment of her entire history.
+    ///   Append-only: old labels stay in the trace as audit history.
+    /// - `IncrementalOnly`: only reflect on cycles produced since the
+    ///   most recent `SleepCycleStart`. Cheaper; old judgments freeze.
+    pub reflection_mode: ReflectionMode,
     /// SHY: per-cycle multiplier on hippocampus episode `replay_priority`.
     pub shy_hippo_decay: f32,
     /// SHY: bump added to `replay_priority` when a cycle's reflection labels
@@ -126,6 +171,22 @@ pub struct Tunables {
     /// Cycles before the amygdala valence head is trusted enough for the
     /// cross-check (#3) to influence DPO weighting and prompt feedback.
     pub amygdala_warmup_cycles: u32,
+
+    // -- Reflection-time context management ---------------------------------
+    /// Uniform per-event truncation applied by reflection's prompt builder
+    /// to free-form text fields (Observation.raw, ExecutorCall.args,
+    /// ExecutorResult.output, PlannerProposal.reasoning_text,
+    /// Override.justification). No per-kind tiers — wake-side tools should
+    /// target output ≤ this size (e.g. `read_doc_chunk`'s default).
+    pub event_truncation_chars: usize,
+    /// Floor for the dynamic-eviction step that halves truncation when a
+    /// batch is over `batch_token_budget`. Truncation never drops below
+    /// this; if budget is still busted at the floor, a `ReflectionPromptStats`
+    /// event flags the over-budget call rather than dropping primaries.
+    pub event_truncation_min_chars: usize,
+    /// Reflection batch token budget (approximate, `chars / 4`). Enforced
+    /// by `render_prompt` via context-then-hindsight-then-truncation eviction.
+    pub batch_token_budget: usize,
 }
 
 impl Default for Tunables {
@@ -133,16 +194,20 @@ impl Default for Tunables {
         Self {
             interrupt_threshold: 0.6,
             planner_retry_cap: 3,
+            planner_max_tokens: 4096,
             retrieval_top_k: 5,
+            retrieval_salience_weight: 0.5,
             trace_queue_capacity: 256,
             idle_poll_interval_ms: 50,
             clock_interval_ms: 30_000,
             context_token_budget: 6000,
+            recent_trace_cap: 32,
             batch_size_primary: 1,
             batch_size_context: 3,
             replay_priority_floor: 0.0,
             hindsight_horizon: 5,
             reflection_batch_cap: 8,
+            reflection_mode: ReflectionMode::default(),
             shy_hippo_decay: 0.95,
             shy_reinforce_bump: 0.1,
             shy_reinforce_threshold: 0.5,
@@ -164,6 +229,10 @@ impl Default for Tunables {
             rpe_train_floor: 0.3,
             valence_train_floor: 0.3,
             amygdala_warmup_cycles: 64,
+
+            event_truncation_chars: 1600,
+            event_truncation_min_chars: 200,
+            batch_token_budget: 100_000,
         }
     }
 }

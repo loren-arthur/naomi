@@ -2,55 +2,65 @@
 
 A long-lived personal agent built around a single self-improving loop.
 
-> **Status: runnable.** Wake loop is live: orchestrator + amygdala service + planner + TUI + nap continuity + hippocampus writes + startup recovery + personality seeder. Sleep training pipeline is in flight separately. The architecture in this README and [docs/](docs/) is the design map; what's built is summarized in **Quick start** below.
+> **Status: runnable.** Wake loop is live: orchestrator + amygdala + planner + trainer + TUI + nap continuity + hippocampus writes + startup recovery + personality seeder, all driven by a single binary that supervises the planner and amygdala as child processes. Sleep training pipeline is in flight separately. The architecture in this README and [docs/](docs/) is the design map; what's built is summarized in **Quick start** below.
 
 ---
 
 ## Quick start
 
-Three terminals, plus a one-time personality seed.
+One binary, one config file. Naomi spawns the planner and amygdala itself, stops the planner before sleep-time training so the LoRA can claim the GPU, and brings it back after.
 
-**Set up once** (Rust workspace + two Python services):
+**Set up once** (Rust workspace + three Python venvs):
 
 ```bash
-# 1. Rust workspace builds without prerequisites:
+# 1. Rust workspace:
 cargo build --release -p naomi-orchestrator
 
-# 2. Amygdala service venv (RWKV-7 trunk, FastAPI):
+# 2. Amygdala service (RWKV-7 trunk, FastAPI):
 cd services/amygdala
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 deactivate && cd ../..
 
-# 3. Planner venv (llama.cpp serving Qwen3-14B Q4_K_M):
+# 3. Planner (llama.cpp serving Qwen3-14B Q4_K_M):
 uv venv ~/.naomi/vllm-venv --python 3.12
 source ~/.naomi/vllm-venv/bin/activate
 CMAKE_ARGS="-DGGML_CUDA=on" uv pip install 'llama-cpp-python[server]' huggingface-hub
 deactivate
 
-# 4. Personality seeder venv (Swiss Ephemeris, one-shot):
+# 4. Trainer (Unsloth NF4 QLoRA, sleep-time subprocess):
+cd services/trainer
+python -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev]"
+deactivate && cd ../..
+
+# 5. Personality seeder (Swiss Ephemeris, one-shot):
 cd services/personality-seed
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 deactivate && cd ../..
 ```
 
-**Run it** (three terminals):
+The first run also fetches the Qwen3-14B Q4_K_M GGUF (~9GB) from `Qwen/Qwen3-14B-GGUF` into `~/.naomi/models/` — naomi's planner supervisor will download it on its own if missing.
+
+**Configure** (one TOML, in your data dir):
 
 ```bash
-# Terminal 1: amygdala trunk on :8081
-./scripts/serve-amygdala.sh
-
-# Terminal 2: planner on :8000 (downloads ~9GB GGUF on first run)
-./scripts/serve-planner.sh
-
-# Terminal 3: naomi (with TUI)
-./scripts/run-naomi.sh -- --tui
+mkdir -p naomi-data
+cp naomi-data/naomi.toml naomi-data/naomi.toml.bak 2>/dev/null  # if you already have one
 ```
 
-Hit `Esc` or `Ctrl+C` in the TUI to exit. Trace lands in `./naomi-data/events/`.
+If `naomi-data/naomi.toml` doesn't exist, the binary writes a starter on first run. The starter committed alongside this README enables planner + amygdala + trainer + TUI; flip `enabled` / `manage` flags to suit. See [agent/src/cfg.rs](agent/src/cfg.rs) for the full schema.
 
-**Seed a personality once** (after the planner is running):
+**Run it** (one terminal):
+
+```bash
+./target/release/naomi --data-dir ./naomi-data
+```
+
+Hit `Esc` or `Ctrl+C` in the TUI to exit. Naomi tears down its managed children on shutdown. Trace lands in `./naomi-data/events/`.
+
+**Seed a personality once** (after naomi is running, so the planner is up):
 
 ```bash
 cd services/personality-seed && source .venv/bin/activate
@@ -64,12 +74,12 @@ naomi-seed-personality \
 
 Naomi's "first boot" timestamp is the `timestamp_wall` of the first event in your earliest trace file — `head -1 naomi-data/events/<earliest>.jsonl` and read `.timestamp_wall`. Or pick a fresh moment, nuke `naomi-data/`, and let the next run write the canonical first event.
 
+**Sanity check without GPU:** set every `enabled` to `false` in `naomi.toml` and re-run — the loop runs end-to-end against in-process stubs (zero servers, no model load).
+
 **Detail docs:**
-- [scripts/README.md](scripts/README.md) — launch flags, environment variables, integration test
+- [agent/src/cfg.rs](agent/src/cfg.rs) — `naomi.toml` schema (every field documented inline)
 - [services/amygdala/README.md](services/amygdala/README.md) — RWKV-7 trunk + heads + RND online training, env config
 - [services/personality-seed/README.md](services/personality-seed/README.md) — natal chart + synthesis details
-
-**Sanity check without GPU:** `./scripts/serve-amygdala.sh --mock & ./scripts/run-naomi.sh --all-stub` — exercises the loop end-to-end with no model load.
 
 ---
 
@@ -253,8 +263,19 @@ Both are managed by the scheduler; both are tracked through the same `mode` chan
 ```
 naomi/
 ├── README.md                  ← this file
-├── agent/                     ← Rust crate (empty scaffold)
-├── orchestrator/              ← Rust crate (candle smoke test)
+├── agent/                     ← wake binary + supervisor + cycle + sleep
+├── orchestrator/              ← thin re-export crate that ships the `naomi` bin
+├── inference/                 ← planner / embedder / amygdala client traits
+├── trace/                     ← append-only event store
+├── services/
+│   ├── amygdala/              ← RWKV-7 trunk + heads (FastAPI, child of naomi)
+│   ├── trainer/               ← Unsloth NF4 QLoRA sleep-time trainer (subprocess)
+│   └── personality-seed/      ← Swiss-Ephemeris one-shot first-boot seeder
+├── naomi-data/
+│   ├── naomi.toml             ← single config file (schema in agent/src/cfg.rs)
+│   ├── events/                ← trace JSONL
+│   ├── checkpoints/           ← amygdala session snapshots
+│   └── prompts/               ← editable planner prompts (incl. personality.txt)
 └── docs/
     ├── brain.md               ← neuroscience reference (~4500 words)
     ├── tunables.md            ← parameter list

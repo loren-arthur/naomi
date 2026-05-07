@@ -72,6 +72,43 @@ class RndStore:
     def get(self, naomi_id: UUID):
         return self._by_naomi.get(naomi_id)
 
+    async def reset_predictors_after_trunk_swap(self) -> int:
+        """Reset every naomi's RND predictor (target stays frozen) so
+        novelty re-fits to the new trunk's hidden-state distribution.
+
+        After a trunk fine-tune the trunk's representation space has
+        shifted; the old predictor's "what's familiar" is from a
+        different feature space. Without this reset, novelty would
+        spike artificially for hours of wake on every event after a
+        sleep that trained the trunk. Reset returns the cold-start
+        curve in the new feature space; the random target staying
+        frozen preserves the noisy-TV defense.
+
+        Returns the number of naomis reset.
+        """
+        async with self._registry_lock:
+            naomi_ids = list(self._by_naomi.keys())
+        n = 0
+        for nid in naomi_ids:
+            entry = self._by_naomi[nid]
+            async with entry.lock:
+                # Rebuild predictor weights in place from a fresh
+                # random init; keep the target tensor untouched so the
+                # novelty signal still has a stable reference.
+                fresh = RndNovelty(self.hidden_dim).to(self.device)
+                entry.rnd.predictor.load_state_dict(fresh.predictor.state_dict())
+                # Reset running loss stats so cold-start variance shows
+                # up correctly on the first post-swap reads.
+                entry.rnd.loss_mean.fill_(0.0)
+                entry.rnd.loss_var.fill_(1.0)
+                entry.rnd.count.fill_(0.0)
+                # Rebuild optimizer state — old momentum is meaningless
+                # against the new predictor weights.
+                params = [p for p in entry.rnd.predictor.parameters() if p.requires_grad]
+                entry.optimizer = optim.Adam(params, lr=self.lr)
+            n += 1
+        return n
+
     # ------------------------------------------------------------------
     # (de)serialization for checkpoints
     # ------------------------------------------------------------------

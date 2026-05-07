@@ -54,14 +54,28 @@ def write_meta(out_dir: Path, meta: CheckpointMeta) -> Path:
     return path
 
 
-def emit_orchestrator_result(out_dir: Path, samples: int) -> dict[str, Any]:
+def emit_orchestrator_result(
+    out_dir: Path,
+    samples: int,
+    *,
+    trunk_swapped: bool = False,
+    shrink_perturb_fired: bool = False,
+    rnd_predictors_reset: int = 0,
+) -> dict[str, Any]:
     """Shape printed to stdout for the orchestrator subprocess wrapper to parse.
 
     Always emits an absolute path so the `checkpoint_after` ref the
     orchestrator stamps into the trace stays valid regardless of where
     a future consumer process runs from.
+
+    `trunk_swapped` and the related flags surface to the Rust
+    orchestrator so it can emit a `TrunkSwap` trace event when the
+    amygdala service updated trunk weights this cycle.
     """
     return {
         "checkpoint_dir": str(out_dir.resolve()),
         "samples": samples,
+        "trunk_swapped": bool(trunk_swapped),
+        "shrink_perturb_fired": bool(shrink_perturb_fired),
+        "rnd_predictors_reset": int(rnd_predictors_reset),
     }

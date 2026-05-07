@@ -7,14 +7,20 @@ Naomi's wake loop is a serial control loop that turns external observations into
 ## The cycle
 
 ```
-Observation (fresh input OR prior external ExecutorResult)
+Observation bundle (everything that arrived this tick:
+  fresh sensor input + clock heartbeat + tool_results + process_status)
    │
    ▼
-Fan-out at production
+Fan-out at production (per observation in the bundle)
    │
    ├─► Hippocampus: baseline retrieval (cheap, automatic)
-   ├─► Amygdala: trunk consumes observation, scalars updated
+   ├─► Amygdala: anchor readout taken before bundle, then per-obs
+   │              consume + after-readout, giving the planner Δ per obs
+   │              ("which observation moved naomi the most this tick")
    └─► Trace: async write
+   │
+   ▼
+Bundle-final readout = the last per-obs after-state (used as input_signal)
    │
    ▼
 Branch on (active plan?) × (amygdala interrupt?):
@@ -36,7 +42,7 @@ Executor (external action only)
 ExecutorResult → next cycle's Observation
 ```
 
-Most cycles short-circuit. The planner is engaged only when (a) there is no active plan, (b) the active plan is exhausted, or (c) the amygdala interrupts.
+Most cycles short-circuit. The planner is engaged at most **once per tick**, only when (a) there is no active plan, (b) the active plan is exhausted, or (c) the amygdala interrupts. The pump polls all sensors non-blocking, hands the whole bundle to one cycle, and that cycle makes one planner call max — so a heartbeat that lands alongside a chat line doesn't trigger two back-to-back planner runs over partially-overlapping context.
 
 ## Components
 
@@ -53,7 +59,7 @@ Most cycles short-circuit. The planner is engaged only when (a) there is no acti
 | Piece | Role | Doc |
 |---|---|---|
 | Working memory | Active plan + recent trajectory; readable by amygdala and planner | [working_memory.md](working_memory.md) |
-| Neuromodulator bus | Global hyperparameters (arousal, tonic_reward, mode) | [neuromodulator_bus.md](neuromodulator_bus.md) |
+| Neuromodulator bus | Global hyperparameters (arousal, context_pressure, mode) | [neuromodulator_bus.md](neuromodulator_bus.md) |
 | Trace | Append-only event log; the substrate sleep-time training reads | [trace.md](trace.md) |
 
 ## Cross-cutting principles
@@ -75,7 +81,7 @@ Both are user-invoked in v1 — no automatic scheduler.
 
 | Mode | Duration | What runs | Effect on wake |
 |---|---|---|---|
-| **Nap** | seconds | Inter-task reset: clear Tier 1 (active plan, recent outcomes, conversation), clear Tier 2 (promoted retrievals), reset `arousal` and `tonic_reward` to baseline. Long-term stores untouched. | Brief pause, then wake resumes on a clean slate |
+| **Nap** | seconds | Inter-task reset: clear Tier 1 (active plan, recent outcomes, conversation), clear Tier 2 (promoted retrievals), reset `arousal` to baseline. Long-term stores untouched. | Brief pause, then wake resumes on a clean slate |
 | **Sleep** | hours | Reflection (planner reads traces with hindsight, emits RPE / amygdala / DPO labels), training (planner DPO + amygdala heads), salience decay over hippocampus retrieval scores. | `mode` flips to `Sleep`; wake yields fully until done |
 
 The neuromod bus's `context_pressure` channel is informational and lets the planner self-throttle conciseness when full; it does not auto-trigger either mode.

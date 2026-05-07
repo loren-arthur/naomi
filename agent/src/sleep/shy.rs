@@ -70,8 +70,14 @@ fn build_reinforcement_map(
 
     for ev in corpus {
         event_to_cycle.insert(ev.event_id, ev.cycle_id);
-        if let Payload::HippoWrite(hw) = &ev.payload {
-            cycle_to_episode.insert(ev.cycle_id, hw.episode_id);
+        match &ev.payload {
+            Payload::EpisodeWrite(ew) => {
+                cycle_to_episode.insert(ev.cycle_id, ew.episode_id);
+            }
+            Payload::HippoWrite(hw) => {
+                cycle_to_episode.entry(ev.cycle_id).or_insert(hw.episode_id);
+            }
+            _ => {}
         }
     }
 
@@ -168,6 +174,7 @@ mod tests {
                 replay_priority: 1.0,
                 entities: vec![],
                 relations: vec![],
+                original_hippo_write_id: None,
             })
             .await
             .unwrap();
@@ -181,6 +188,7 @@ mod tests {
                 replay_priority: 1.0,
                 entities: vec![],
                 relations: vec![],
+                original_hippo_write_id: None,
             })
             .await
             .unwrap();

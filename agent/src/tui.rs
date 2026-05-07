@@ -15,8 +15,8 @@
 //!    pushes Naomi's words into the chat pane before delegating, so
 //!    nothing in the cycle / tool plumbing needs to know the TUI exists.
 //!  - the `TappedPlanner` wraps the chosen `Planner` and ships the
-//!    free-form thinking prefix (everything before `<plan`) into the
-//!    thinking pane on every `propose` call.
+//!    free-form thinking prefix (everything before the first `<tool_call>`
+//!    block) into the thinking pane on every `propose` call.
 //!  - `tui_layer` is a `tracing_subscriber::Layer` that flattens each
 //!    event into `LEVEL target msg key=val ...` and forwards it to the
 //!    log pane. The fmt layer is *not* installed when `--tui` is on,
@@ -42,7 +42,7 @@ use crossterm::terminal::{
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Tabs, Wrap};
@@ -71,7 +71,6 @@ use crate::sensor::{Sensor, SensorError};
 /// "no plan" from "empty plan".
 #[derive(Clone, Debug)]
 pub struct PlanSnapshot {
-    pub goal: String,
     /// `(action_render, reason)` per step.
     pub steps: Vec<(String, String)>,
     pub cursor: usize,
@@ -84,7 +83,6 @@ impl PlanSnapshot {
     pub fn from_plan(plan: Option<&Plan>, cursor: usize) -> Self {
         match plan {
             Some(p) => Self {
-                goal: p.goal.clone(),
                 steps: p
                     .steps
                     .iter()
@@ -101,7 +99,6 @@ impl PlanSnapshot {
                 active: true,
             },
             None => Self {
-                goal: String::new(),
                 steps: Vec::new(),
                 cursor: 0,
                 active: false,
@@ -340,13 +337,6 @@ impl Tool for BusUserMessageTool {
     fn args_schema(&self) -> Value {
         self.inner.args_schema()
     }
-    fn parse_call(
-        &self,
-        attrs: std::collections::HashMap<String, String>,
-        body: String,
-    ) -> Result<Value, ToolError> {
-        self.inner.parse_call(attrs, body)
-    }
     async fn execute(&self, args: Value) -> Result<Value, ToolError> {
         // Push to the chat pane first so the user sees the line even if
         // the inner execute path fails downstream.
@@ -373,8 +363,8 @@ impl Tool for BusUserMessageTool {
 // ---------------------------------------------------------------------------
 
 /// Wraps a `Planner` and pushes the free-form thinking prefix (everything
-/// before the first `<plan` tag) of each response into the TUI thinking
-/// pane. Delegates the actual call.
+/// before the first `<tool_call>` block) of each response into the TUI
+/// thinking pane. Delegates the actual call.
 pub struct TappedPlanner<P: Planner + ?Sized> {
     inner: Box<P>,
     thinking_tx: UnboundedSender<String>,
@@ -420,12 +410,12 @@ impl<P: Planner + ?Sized> Planner for TappedPlanner<P> {
     }
 }
 
-/// Pull out everything before the first `<plan` tag, trimmed. If there is
-/// no `<plan` tag the whole text is treated as thinking — the planner
-/// failed to produce a structured plan and the user should still see what
-/// it said.
+/// Pull out everything before the first `<tool_call>` block, trimmed. If
+/// there is no `<tool_call>` marker the whole text is treated as thinking
+/// — the planner emitted pure prose (idle tick) and the user should still
+/// see what it said.
 pub fn extract_thinking(raw: &str) -> String {
-    match raw.find("<plan") {
+    match raw.find("<tool_call>") {
         Some(idx) => raw[..idx].trim().to_string(),
         None => raw.trim().to_string(),
     }
@@ -513,12 +503,12 @@ fn strip_quotes(s: &str) -> String {
 /// Terminal RAII guard: restores the TTY on drop, including on panic.
 /// Pairs `EnableMouseCapture` with `DisableMouseCapture` so wheel events
 /// stop being eaten when the TUI exits.
-struct TerminalGuard {
+pub struct TerminalGuard {
     terminal: Option<Terminal<CrosstermBackend<Stdout>>>,
 }
 
 impl TerminalGuard {
-    fn new() -> Result<Self> {
+    pub fn new() -> Result<Self> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
         execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
@@ -529,7 +519,7 @@ impl TerminalGuard {
         })
     }
 
-    fn terminal_mut(&mut self) -> &mut Terminal<CrosstermBackend<Stdout>> {
+    pub fn terminal_mut(&mut self) -> &mut Terminal<CrosstermBackend<Stdout>> {
         self.terminal.as_mut().expect("terminal taken")
     }
 }
@@ -638,40 +628,55 @@ pub fn visible_window(total: usize, viewport: usize, offset: usize) -> (usize, u
 // UI state
 // ---------------------------------------------------------------------------
 
-/// Which top-level tab is active.
+/// Which top-level tab is active. `Thinking` is reachable via Ctrl-T
+/// only — it is not part of the normal Tab-key cycle.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Tab {
-    Chat,
+    Main,
     Debug,
+    Thinking,
 }
 
 /// Which pane within the active tab has focus. Keys + mouse-wheel target
 /// the focused pane.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum PaneFocus {
+    // Main tab.
     Chat,
-    Thinking,
-    Log,
+    Goal,
+    ActiveTasks,
+    // Debug tab.
     Neuromod,
     Plan,
     Executor,
     Amygdala,
+    LastEpisode,
+    // Thinking tab.
+    Thinking,
 }
 
 impl PaneFocus {
     /// Cycle within a tab. Forward order:
-    /// chat: Chat -> Thinking -> Log -> Chat
-    /// debug: Neuromod -> Plan -> Executor -> Amygdala -> Neuromod
+    /// main:  Chat -> ActiveTasks -> Goal -> Chat
+    /// debug: Neuromod -> Plan -> Executor -> Amygdala -> LastEpisode -> Neuromod
+    /// thinking: just Thinking
     fn next(self, tab: Tab, reverse: bool) -> Self {
         match tab {
-            Tab::Chat => {
-                let order = [Self::Chat, Self::Thinking, Self::Log];
+            Tab::Main => {
+                let order = [Self::Chat, Self::ActiveTasks, Self::Goal];
                 cycle_through(self, &order, reverse)
             }
             Tab::Debug => {
-                let order = [Self::Neuromod, Self::Plan, Self::Executor, Self::Amygdala];
+                let order = [
+                    Self::Neuromod,
+                    Self::Plan,
+                    Self::Executor,
+                    Self::Amygdala,
+                    Self::LastEpisode,
+                ];
                 cycle_through(self, &order, reverse)
             }
+            Tab::Thinking => Self::Thinking,
         }
     }
 }
@@ -719,29 +724,52 @@ impl LogBuf {
     }
 }
 
+/// One Episode rendered into the Debug tab's "last episode" pane.
+#[derive(Clone, Debug)]
+pub struct EpisodeSummary {
+    pub tool: String,
+    pub reason: String,
+    pub outcome_kind: String,
+    pub goals_snapshot: String,
+    pub input: AmygdalaSignal,
+    pub candidate: AmygdalaSignal,
+    pub outcome_signal: AmygdalaSignal,
+}
+
 /// All visible state for the UI. Lives entirely outside the terminal so
 /// it's testable without a tty.
 pub struct UiState {
-    // Chat tab buffers.
+    // Main tab buffers.
     pub chat: Vec<String>,
+    /// Latest goals.txt content. Polled from disk by the TUI client; if
+    /// the file is unreadable this stays empty and the pane shows an
+    /// "(no goals)" placeholder.
+    pub goal_text: String,
+    // Thinking tab buffer.
     pub thinking: Vec<String>,
-    pub log: Vec<String>,
     // Debug tab buffers.
     pub neuromod: Option<NeuromodSnapshot>,
     pub plan: Option<PlanSnapshot>,
     pub executor: LogBuf,
     pub amygdala: LogBuf,
+    /// Most-recent finalized Episode rendered on the Debug tab.
+    pub last_episode: Option<EpisodeSummary>,
     // Per-pane scroll state.
     pub scroll_chat: ScrollState,
+    pub scroll_goal: ScrollState,
+    pub scroll_active_tasks: ScrollState,
     pub scroll_thinking: ScrollState,
-    pub scroll_log: ScrollState,
     pub scroll_neuromod: ScrollState,
     pub scroll_plan: ScrollState,
     pub scroll_executor: ScrollState,
     pub scroll_amygdala: ScrollState,
+    pub scroll_last_episode: ScrollState,
     // Tab + focus.
     pub tab: Tab,
     pub focus: PaneFocus,
+    /// Tab to return to when leaving the Thinking screen via Esc. Set
+    /// when entering Thinking so Esc takes you back to where you were.
+    pub thinking_return_tab: Tab,
     // Input row.
     pub input: String,
 }
@@ -750,21 +778,25 @@ impl Default for UiState {
     fn default() -> Self {
         Self {
             chat: Vec::new(),
+            goal_text: String::new(),
             thinking: Vec::new(),
-            log: Vec::new(),
             neuromod: None,
             plan: None,
             executor: LogBuf::with_cap(MAX_LOG_ROWS),
             amygdala: LogBuf::with_cap(MAX_LOG_ROWS),
+            last_episode: None,
             scroll_chat: ScrollState::new_stuck(),
+            scroll_goal: ScrollState::new_stuck(),
+            scroll_active_tasks: ScrollState::new_stuck(),
             scroll_thinking: ScrollState::new_stuck(),
-            scroll_log: ScrollState::new_stuck(),
             scroll_neuromod: ScrollState::new_stuck(),
             scroll_plan: ScrollState::new_stuck(),
             scroll_executor: ScrollState::new_stuck(),
             scroll_amygdala: ScrollState::new_stuck(),
-            tab: Tab::Chat,
+            scroll_last_episode: ScrollState::new_stuck(),
+            tab: Tab::Main,
             focus: PaneFocus::Chat,
+            thinking_return_tab: Tab::Main,
             input: String::new(),
         }
     }
@@ -772,11 +804,16 @@ impl Default for UiState {
 
 impl UiState {
     /// Switch to the named tab. Resets focus to that tab's first pane.
+    /// When jumping to Thinking, remembers where to come back to.
     pub fn set_tab(&mut self, tab: Tab) {
+        if matches!(tab, Tab::Thinking) && self.tab != Tab::Thinking {
+            self.thinking_return_tab = self.tab;
+        }
         self.tab = tab;
         self.focus = match tab {
-            Tab::Chat => PaneFocus::Chat,
+            Tab::Main => PaneFocus::Chat,
             Tab::Debug => PaneFocus::Neuromod,
+            Tab::Thinking => PaneFocus::Thinking,
         };
     }
 
@@ -790,12 +827,14 @@ impl UiState {
     pub fn focused_scroll_mut(&mut self) -> &mut ScrollState {
         match self.focus {
             PaneFocus::Chat => &mut self.scroll_chat,
+            PaneFocus::Goal => &mut self.scroll_goal,
+            PaneFocus::ActiveTasks => &mut self.scroll_active_tasks,
             PaneFocus::Thinking => &mut self.scroll_thinking,
-            PaneFocus::Log => &mut self.scroll_log,
             PaneFocus::Neuromod => &mut self.scroll_neuromod,
             PaneFocus::Plan => &mut self.scroll_plan,
             PaneFocus::Executor => &mut self.scroll_executor,
             PaneFocus::Amygdala => &mut self.scroll_amygdala,
+            PaneFocus::LastEpisode => &mut self.scroll_last_episode,
         }
     }
 
@@ -803,12 +842,25 @@ impl UiState {
     pub fn focused_total(&self) -> usize {
         match self.focus {
             PaneFocus::Chat => self.chat.len(),
+            PaneFocus::Goal => self.goal_text.lines().count().max(1),
+            PaneFocus::ActiveTasks => self.active_tasks_row_count(),
             PaneFocus::Thinking => self.thinking.len(),
-            PaneFocus::Log => self.log.len(),
             PaneFocus::Neuromod => 4, // four-row table; never scrolls usefully
             PaneFocus::Plan => self.plan_row_count(),
             PaneFocus::Executor => self.executor.rows.len(),
             PaneFocus::Amygdala => self.amygdala.rows.len(),
+            PaneFocus::LastEpisode => self
+                .last_episode
+                .as_ref()
+                .map(|_| 8) // tool / reason / outcome / goals / 3 readouts / divider
+                .unwrap_or(1),
+        }
+    }
+
+    fn active_tasks_row_count(&self) -> usize {
+        match &self.plan {
+            Some(p) if p.active => p.steps.len().max(1),
+            _ => 1,
         }
     }
 
@@ -834,14 +886,24 @@ impl UiState {
             self.scroll_thinking.offset = 0;
         }
     }
-    pub fn ingest_log(&mut self, line: String) {
-        push_capped(&mut self.log, line, MAX_LINES);
-        if self.scroll_log.stuck_to_bottom {
-            self.scroll_log.offset = 0;
-        }
+    pub fn ingest_log(&mut self, _line: String) {
+        // Log pane was retired in favor of dedicated Debug-tab panes; keep
+        // the method as a no-op so existing callers in the run-loop /
+        // tests don't have to change shape.
     }
     pub fn ingest_neuromod(&mut self, snap: NeuromodSnapshot) {
         self.neuromod = Some(snap);
+    }
+    /// Update the cached goals.txt content. The TUI client polls disk
+    /// on a timer and feeds this; if the file is missing we leave the
+    /// previous value in place rather than blank the pane on a transient
+    /// read failure.
+    pub fn ingest_goal_text(&mut self, text: String) {
+        self.goal_text = text;
+    }
+    /// Replace the most-recent-Episode summary shown on the Debug tab.
+    pub fn ingest_episode(&mut self, summary: EpisodeSummary) {
+        self.last_episode = Some(summary);
     }
     pub fn ingest_plan(&mut self, plan: PlanSnapshot) {
         self.plan = Some(plan);
@@ -863,23 +925,124 @@ impl UiState {
     }
 }
 
+/// Strip control characters that ratatui's wrap can't lay out. Anything
+/// in the C0 range except `\t` becomes a space; everything else is kept.
+/// Used on user-controlled fields (file paths, queries) before they
+/// land in a Line.
+fn sanitize(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c == '\t' || (c as u32) < 0x20 || c == '\u{7f}' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// Hard cap on any sanitized snippet we put into a row; the trace has
+/// the full payload, the pane is just an at-a-glance log.
+const SNIPPET_MAX: usize = 80;
+
+fn snippet(s: &str) -> String {
+    let clean = sanitize(s);
+    if clean.chars().count() <= SNIPPET_MAX {
+        clean
+    } else {
+        let mut head: String = clean.chars().take(SNIPPET_MAX).collect();
+        head.push('…');
+        head
+    }
+}
+
 fn format_executor_row(e: &ExecutorEntry) -> String {
     let ts = short_timestamp();
-    let args = serde_json::to_string(&e.args).unwrap_or_else(|_| "{}".into());
-    match &e.error {
-        None => {
-            let out = serde_json::to_string(&e.output).unwrap_or_else(|_| "null".into());
+    let lat = e.latency_ms;
+    if let Some((kind, msg)) = &e.error {
+        return format!(
+            "{ts} {tool} ERROR: {kind}: {msg} ({lat}ms)",
+            tool = e.tool,
+            msg = snippet(msg),
+        );
+    }
+    let summary = summarize_tool_call(&e.tool, &e.args, &e.output);
+    format!("{ts} {tool} · {summary} ({lat}ms)", tool = e.tool)
+}
+
+/// Per-tool one-liner. Pulls just the few fields a human cares about at
+/// a glance; full args/output stay in the trace. Falls back to a
+/// generic `ok` when the tool isn't specially handled.
+fn summarize_tool_call(tool: &str, args: &Value, output: &Value) -> String {
+    match tool {
+        "read_doc_chunk" => {
+            let path = args.get("file_path").and_then(|v| v.as_str()).unwrap_or("?");
+            let next = output.get("next_offset").and_then(|v| v.as_u64()).unwrap_or(0);
+            let total = output.get("total_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+            let eof = output.get("eof").and_then(|v| v.as_bool()).unwrap_or(false);
+            let extractor = output
+                .get("extractor")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let eof_tag = if eof { " eof" } else { "" };
+            let ext_tag = if extractor.is_empty() {
+                String::new()
+            } else {
+                format!(" [{extractor}]")
+            };
             format!(
-                "{ts} {tool}({args}) -> {out} ({lat}ms)",
-                tool = e.tool,
-                lat = e.latency_ms
+                "{path} → {next}/{total}B{eof_tag}{ext_tag}",
+                path = snippet(path)
             )
         }
-        Some((kind, msg)) => format!(
-            "{ts} {tool}({args}) -> ERROR: {kind}: {msg} ({lat}ms)",
-            tool = e.tool,
-            lat = e.latency_ms
-        ),
+        "list_files" => {
+            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("?");
+            let recursive = args
+                .get("recursive")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let pattern = args.get("pattern").and_then(|v| v.as_str());
+            let count = output
+                .get("total_returned")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let truncated = output
+                .get("truncated")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let trunc_tag = if truncated { " (truncated)" } else { "" };
+            let rec_tag = if recursive { " *" } else { "" };
+            let pat_tag = pattern.map(|p| format!(" [{p}]")).unwrap_or_default();
+            format!(
+                "{path}{rec_tag}{pat_tag} → {count} entries{trunc_tag}",
+                path = snippet(path)
+            )
+        }
+        "deep_recall" => {
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let count = output.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
+            format!("\"{q}\" → {count} hits", q = snippet(query))
+        }
+        "user_message" => {
+            let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            format!("to user: \"{}\"", snippet(text))
+        }
+        "take_nap" | "start_sleep" => {
+            let reason = output
+                .get("reason")
+                .or_else(|| args.get("reason"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if reason.is_empty() {
+                "scheduled".into()
+            } else {
+                format!("scheduled · {}", snippet(reason))
+            }
+        }
+        _ => match output {
+            Value::Object(_) => "ok".into(),
+            other => snippet(&other.to_string()),
+        },
     }
 }
 
@@ -932,14 +1095,53 @@ pub fn apply_key(state: &mut UiState, k: KeyEvent) -> InputAction {
     if k.kind != KeyEventKind::Press {
         return InputAction::None;
     }
+
+    // Vim-style scroll keys fire on read-only panes (everything except
+    // the chat pane on Main, which owns the input row). Centralized here
+    // so the match arms below stay readable.
+    let typing_into_input = state.tab == Tab::Main && state.focus == PaneFocus::Chat;
+
     match (k.code, k.modifiers) {
-        (KeyCode::Char('c'), KeyModifiers::CONTROL) | (KeyCode::Esc, _) => InputAction::Quit,
-        (KeyCode::Char('1'), KeyModifiers::CONTROL) => {
-            state.set_tab(Tab::Chat);
+        // Ctrl-C always quits. Esc on Thinking returns to the prior tab
+        // rather than quitting; Esc elsewhere also quits (existing
+        // behavior).
+        (KeyCode::Char('c'), KeyModifiers::CONTROL) => InputAction::Quit,
+        (KeyCode::Esc, _) => {
+            if state.tab == Tab::Thinking {
+                state.set_tab(state.thinking_return_tab);
+                InputAction::None
+            } else {
+                InputAction::Quit
+            }
+        }
+        // Ctrl-T jumps to the Thinking tab from anywhere.
+        (KeyCode::Char('t'), KeyModifiers::CONTROL) => {
+            state.set_tab(Tab::Thinking);
             InputAction::None
         }
-        (KeyCode::Char('2'), KeyModifiers::CONTROL) => {
+        // Ctrl-D toggles Main↔Debug. Preserved from the prior layout —
+        // some terminals don't pass Ctrl+digit cleanly, so this is the
+        // reliable two-tab toggle.
+        (KeyCode::Char('d'), KeyModifiers::CONTROL) => {
+            let target = match state.tab {
+                Tab::Main => Tab::Debug,
+                Tab::Debug => Tab::Main,
+                Tab::Thinking => Tab::Main,
+            };
+            state.set_tab(target);
+            InputAction::None
+        }
+        // 1 / 2 / 3 direct nav. Only fire when not typing into the input.
+        (KeyCode::Char('1'), _) if !typing_into_input => {
+            state.set_tab(Tab::Main);
+            InputAction::None
+        }
+        (KeyCode::Char('2'), _) if !typing_into_input => {
             state.set_tab(Tab::Debug);
+            InputAction::None
+        }
+        (KeyCode::Char('3'), _) if !typing_into_input => {
+            state.set_tab(Tab::Thinking);
             InputAction::None
         }
         (KeyCode::Tab, m) if m.contains(KeyModifiers::SHIFT) => {
@@ -954,10 +1156,59 @@ pub fn apply_key(state: &mut UiState, k: KeyEvent) -> InputAction {
             state.cycle_focus(false);
             InputAction::None
         }
+        // Arrow keys scroll the focused pane regardless of context —
+        // they don't conflict with text input.
+        (KeyCode::Up, _) => {
+            let total = state.focused_total();
+            state.focused_scroll_mut().scroll_up(1, total, 10);
+            InputAction::None
+        }
+        (KeyCode::Down, _) => {
+            state.focused_scroll_mut().scroll_down(1);
+            InputAction::None
+        }
+        // Vim keys: only fire when focus is on a read-only pane so they
+        // don't swallow text on the chat pane. j/k = single line,
+        // Ctrl-d/Ctrl-u = half-page, gg/G = top/bottom (Home/End),
+        // h/l = horizontal alias for prev/next pane (Tab/BackTab).
+        (KeyCode::Char('k'), m)
+            if !typing_into_input && !m.contains(KeyModifiers::CONTROL) =>
+        {
+            let total = state.focused_total();
+            state.focused_scroll_mut().scroll_up(1, total, 10);
+            InputAction::None
+        }
+        (KeyCode::Char('j'), m)
+            if !typing_into_input && !m.contains(KeyModifiers::CONTROL) =>
+        {
+            state.focused_scroll_mut().scroll_down(1);
+            InputAction::None
+        }
+        (KeyCode::Char('h'), m)
+            if !typing_into_input && !m.contains(KeyModifiers::CONTROL) =>
+        {
+            state.cycle_focus(true);
+            InputAction::None
+        }
+        (KeyCode::Char('l'), m)
+            if !typing_into_input && !m.contains(KeyModifiers::CONTROL) =>
+        {
+            state.cycle_focus(false);
+            InputAction::None
+        }
+        (KeyCode::Char('G'), m) if !typing_into_input && !m.contains(KeyModifiers::CONTROL) => {
+            state.focused_scroll_mut().end();
+            InputAction::None
+        }
+        (KeyCode::Char('g'), m) if !typing_into_input && !m.contains(KeyModifiers::CONTROL) => {
+            // Single 'g' jumps to top — `gg` would need a small key-sequence
+            // tracker; keeping it as one-keystroke for simplicity.
+            let total = state.focused_total();
+            let s = state.focused_scroll_mut();
+            s.scroll_up(total, total, 1);
+            InputAction::None
+        }
         (KeyCode::PageUp, _) => {
-            // Use a default viewport of 10 rows when the actual draw size
-            // is unknown to the state machine; the run loop overwrites
-            // this through `apply_scroll_with_viewport` for accuracy.
             let total = state.focused_total();
             let s = state.focused_scroll_mut();
             s.page_up(total, 10);
@@ -973,18 +1224,26 @@ pub fn apply_key(state: &mut UiState, k: KeyEvent) -> InputAction {
             InputAction::None
         }
         (KeyCode::Home, _) => {
-            // Best-effort: scroll to top of focused pane.
             let total = state.focused_total();
             let s = state.focused_scroll_mut();
             s.scroll_up(total, total, 1);
             InputAction::None
         }
-        (KeyCode::Enter, _) => InputAction::Submit,
-        (KeyCode::Backspace, _) => {
+        // Enter submits when the chat pane has focus on Main; on
+        // read-only panes Enter is a no-op (pressing Enter to "interact"
+        // with a result row could be a future enhancement).
+        (KeyCode::Enter, _) if typing_into_input => InputAction::Submit,
+        (KeyCode::Backspace, _) if typing_into_input => {
             state.input.pop();
             InputAction::None
         }
-        (KeyCode::Char(c), m) if !m.contains(KeyModifiers::CONTROL) => {
+        // Catch-all: only typed characters land in the input box, and
+        // only when the chat pane has focus on Main. On any other pane
+        // typed characters are silently dropped (they'd have already
+        // been intercepted above if they were navigation keys).
+        (KeyCode::Char(c), m)
+            if typing_into_input && !m.contains(KeyModifiers::CONTROL) =>
+        {
             state.input.push(c);
             InputAction::None
         }
@@ -1103,103 +1362,158 @@ pub async fn run_tui(bus: Arc<TuiBus>, lifecycle: LifecycleHandle) -> Result<()>
 // Drawing
 // ---------------------------------------------------------------------------
 
-fn draw(f: &mut ratatui::Frame, state: &UiState) {
+pub fn draw(f: &mut ratatui::Frame, state: &UiState) {
     let size = f.area();
 
-    // Outer split: tab strip | body | input row.
+    // Outer split: tab strip | body | input row. Thinking tab hides the
+    // input row since it's a read-only inspect surface.
+    let show_input = state.tab != Tab::Thinking;
+    let constraints: Vec<Constraint> = if show_input {
+        vec![Constraint::Length(3), Constraint::Min(5), Constraint::Length(3)]
+    } else {
+        vec![Constraint::Length(3), Constraint::Min(5)]
+    };
     let outer = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3), // tab strip
-            Constraint::Min(5),
-            Constraint::Length(3),
-        ])
+        .constraints(constraints)
         .split(size);
 
     draw_tabs(f, outer[0], state);
 
     match state.tab {
-        Tab::Chat => draw_chat_tab(f, outer[1], state),
+        Tab::Main => draw_main_tab(f, outer[1], state),
         Tab::Debug => draw_debug_tab(f, outer[1], state),
+        Tab::Thinking => draw_thinking_tab(f, outer[1], state),
     }
 
-    render_input(f, outer[2], &state.input);
+    if show_input {
+        render_input(f, outer[2], &state.input);
+    }
 }
 
 fn draw_tabs(f: &mut ratatui::Frame, area: Rect, state: &UiState) {
-    let titles = vec![Line::from("chat"), Line::from("debug")];
+    // Split the strip into tabs (left) + status (right). Status carries
+    // mode + arousal + context_pressure so it's always visible regardless
+    // of which tab is active.
+    let split = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(20), Constraint::Length(40)])
+        .split(area);
+
+    // Thinking is reachable via Ctrl-T but doesn't appear in the strip —
+    // it's a peek surface, not a workflow tab. Highlight Main when
+    // Thinking is active so the user has a visual anchor.
+    let titles = vec![Line::from("main"), Line::from("debug")];
     let selected = match state.tab {
-        Tab::Chat => 0,
+        Tab::Main | Tab::Thinking => 0,
         Tab::Debug => 1,
     };
+    let title = match state.tab {
+        Tab::Thinking => "naomi (Ctrl-T: thinking)",
+        _ => "naomi",
+    };
     let tabs = Tabs::new(titles)
-        .block(Block::default().borders(Borders::ALL).title("naomi"))
+        .block(Block::default().borders(Borders::ALL).title(title))
         .select(selected)
         .highlight_style(
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
         );
-    f.render_widget(tabs, area);
+    f.render_widget(tabs, split[0]);
+
+    // Status block on the right.
+    let status_text = format_status_line(state);
+    let status_para = Paragraph::new(status_text)
+        .alignment(Alignment::Right)
+        .block(Block::default().borders(Borders::ALL).title("status"));
+    f.render_widget(status_para, split[1]);
 }
 
-fn draw_chat_tab(f: &mut ratatui::Frame, area: Rect, state: &UiState) {
-    let outer = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(5), Constraint::Length(8)])
-        .split(area);
-    let top = Layout::default()
+fn format_status_line(state: &UiState) -> String {
+    let snap = state.neuromod.as_ref();
+    let mode = snap
+        .map(|s| match s.mode {
+            naomi_trace::Mode::Wake => "wake",
+            naomi_trace::Mode::Nap => "nap",
+            naomi_trace::Mode::Sleep => "sleep",
+        })
+        .unwrap_or("?");
+    let arousal = snap.map(|s| s.arousal).unwrap_or(0.0);
+    let pressure = snap.map(|s| s.context_pressure).unwrap_or(0.0);
+    format!("mode: {mode} | arousal: {arousal:.2} | pressure: {pressure:.2}")
+}
+
+fn draw_main_tab(f: &mut ratatui::Frame, area: Rect, state: &UiState) {
+    // Left ~70% = chat; right ~30% split vertically: goal (top 1/3) +
+    // active tasks (bottom 2/3). The chat pane is the focus of the
+    // Main view; goal / active tasks are passive context.
+    let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(outer[0]);
+        .constraints([Constraint::Percentage(70), Constraint::Percentage(30)])
+        .split(area);
 
     render_chat_pane(
         f,
-        top[0],
+        cols[0],
         &state.chat,
         &state.scroll_chat,
         state.focus == PaneFocus::Chat,
     );
+
+    let right = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(6), Constraint::Min(5)])
+        .split(cols[1]);
+
+    render_goal_pane(f, right[0], state, state.focus == PaneFocus::Goal);
+    render_active_tasks_pane(
+        f,
+        right[1],
+        state,
+        state.focus == PaneFocus::ActiveTasks,
+    );
+}
+
+fn draw_thinking_tab(f: &mut ratatui::Frame, area: Rect, state: &UiState) {
     render_lines_pane(
         f,
-        top[1],
-        "thinking",
+        area,
+        "thinking (Esc: back)",
         &state.thinking,
         &state.scroll_thinking,
-        state.focus == PaneFocus::Thinking,
-    );
-    render_lines_pane(
-        f,
-        outer[1],
-        "log",
-        &state.log,
-        &state.scroll_log,
-        state.focus == PaneFocus::Log,
+        true,
     );
 }
 
 fn draw_debug_tab(f: &mut ratatui::Frame, area: Rect, state: &UiState) {
-    // 2x2 grid.
+    // 2x3 grid: top row neuromod | plan | last_episode; bottom row
+    // executor | amygdala | (empty filler).
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
         .split(area);
     let top = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .constraints([
+            Constraint::Percentage(33),
+            Constraint::Percentage(33),
+            Constraint::Percentage(34),
+        ])
         .split(rows[0]);
     let bot = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
         .split(rows[1]);
 
-    render_neuromod_pane(
-        f,
-        top[0],
-        state,
-        state.focus == PaneFocus::Neuromod,
-    );
+    render_neuromod_pane(f, top[0], state, state.focus == PaneFocus::Neuromod);
     render_plan_pane(f, top[1], state, state.focus == PaneFocus::Plan);
+    render_last_episode_pane(
+        f,
+        top[2],
+        state,
+        state.focus == PaneFocus::LastEpisode,
+    );
     render_lines_pane(
         f,
         bot[0],
@@ -1313,7 +1627,6 @@ fn render_neuromod_pane(f: &mut ratatui::Frame, area: Rect, state: &UiState, foc
             };
             vec![
                 Line::from(format!("arousal:          {:.2}", s.arousal)),
-                Line::from(format!("tonic_reward:     {:+.2}", s.tonic_reward)),
                 Line::from(format!("mode:             {mode}")),
                 Line::from(format!("context_pressure: {:.2}", s.context_pressure)),
             ]
@@ -1330,7 +1643,6 @@ fn render_plan_pane(f: &mut ratatui::Frame, area: Rect, state: &UiState, focused
         None => lines.push(Line::from("(no active plan)")),
         Some(p) if !p.active => lines.push(Line::from("(no active plan)")),
         Some(p) => {
-            lines.push(Line::from(format!("goal: {}", p.goal)));
             for (i, (action, reason)) in p.steps.iter().enumerate() {
                 let marker = if i == p.cursor { "[->]" } else { "    " };
                 lines.push(Line::from(format!("{marker} {i}: {action}")));
@@ -1343,6 +1655,111 @@ fn render_plan_pane(f: &mut ratatui::Frame, area: Rect, state: &UiState, focused
     let visible = lines[start..end].to_vec();
     let p = Paragraph::new(visible).block(block).wrap(Wrap { trim: false });
     f.render_widget(p, area);
+}
+
+fn render_goal_pane(f: &mut ratatui::Frame, area: Rect, state: &UiState, focused: bool) {
+    let block = focused_block("goal", focused);
+    let lines: Vec<Line> = if state.goal_text.trim().is_empty() {
+        vec![Line::from("(no goals)")]
+    } else {
+        state
+            .goal_text
+            .lines()
+            .map(|s| Line::from(s.to_string()))
+            .collect()
+    };
+    let inner_h = area.height.saturating_sub(2) as usize;
+    let (start, end) = visible_window(lines.len(), inner_h.max(1), state.scroll_goal.offset);
+    let visible = lines[start..end].to_vec();
+    let p = Paragraph::new(visible).block(block).wrap(Wrap { trim: false });
+    f.render_widget(p, area);
+}
+
+fn render_active_tasks_pane(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    state: &UiState,
+    focused: bool,
+) {
+    let block = focused_block("active tasks", focused);
+    let mut lines: Vec<Line> = Vec::new();
+    match &state.plan {
+        Some(p) if p.active && !p.steps.is_empty() => {
+            for (i, (action, _reason)) in p.steps.iter().enumerate() {
+                let marker = if i < p.cursor {
+                    "✓"
+                } else if i == p.cursor {
+                    "→"
+                } else {
+                    "·"
+                };
+                lines.push(Line::from(format!("{marker} {action}")));
+            }
+        }
+        _ => lines.push(Line::from("(idle)")),
+    }
+    let inner_h = area.height.saturating_sub(2) as usize;
+    let (start, end) = visible_window(
+        lines.len(),
+        inner_h.max(1),
+        state.scroll_active_tasks.offset,
+    );
+    let visible = lines[start..end].to_vec();
+    let p = Paragraph::new(visible).block(block).wrap(Wrap { trim: false });
+    f.render_widget(p, area);
+}
+
+fn render_last_episode_pane(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    state: &UiState,
+    focused: bool,
+) {
+    let block = focused_block("last episode", focused);
+    let lines: Vec<Line> = match &state.last_episode {
+        None => vec![Line::from("(no episodes yet)")],
+        Some(ep) => {
+            let fmt_sig = |s: &AmygdalaSignal| {
+                format!(
+                    "v={:+.2} a={:+.2} n={:+.2} i={:+.2}",
+                    s.valence, s.arousal, s.novelty, s.interrupt_strength
+                )
+            };
+            let mut v = vec![
+                Line::from(format!("tool:    {}", ep.tool)),
+                Line::from(format!("reason:  {}", truncate(&ep.reason, 80))),
+                Line::from(format!("outcome: {}", ep.outcome_kind)),
+                Line::from(format!("goals:   {}", truncate(&ep.goals_snapshot, 80))),
+                Line::from(""),
+                Line::from(format!("input:     {}", fmt_sig(&ep.input))),
+                Line::from(format!("candidate: {}", fmt_sig(&ep.candidate))),
+                Line::from(format!("outcome:   {}", fmt_sig(&ep.outcome_signal))),
+            ];
+            // Pad to fixed row count for predictable scrolling.
+            while v.len() < 8 {
+                v.push(Line::from(""));
+            }
+            v
+        }
+    };
+    let inner_h = area.height.saturating_sub(2) as usize;
+    let (start, end) = visible_window(
+        lines.len(),
+        inner_h.max(1),
+        state.scroll_last_episode.offset,
+    );
+    let visible = lines[start..end].to_vec();
+    let p = Paragraph::new(visible).block(block).wrap(Wrap { trim: false });
+    f.render_widget(p, area);
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let head: String = s.chars().take(max).collect();
+        format!("{head}…")
+    }
 }
 
 fn focused_block(title: &str, focused: bool) -> Block<'_> {
@@ -1442,6 +1859,7 @@ mod tests {
             Ok(ChatCompletionResponse {
                 text: self.text.clone(),
                 structured: None,
+                tool_calls: Vec::new(),
                 usage: Usage::default(),
             })
         }
@@ -1451,7 +1869,8 @@ mod tests {
     async fn tapped_planner_extracts_thinking_prefix() {
         let bus = TuiBus::new();
         let planner: Box<dyn Planner> = Box::new(FixedPlanner {
-            text: "I think about X.\n\n<plan goal=\"hi\"></plan>".into(),
+            text: "I think about X.\n\n<tool_call>{\"name\":\"x\",\"arguments\":{}}</tool_call>"
+                .into(),
         });
         let tapped = TappedPlanner::new(planner, bus.clone());
 
@@ -1461,6 +1880,7 @@ mod tests {
             system: String::new(),
             messages: Vec::new(),
             response_schema: None,
+            tools: Vec::new(),
             sampling: Default::default(),
         };
         let _ = tapped.propose(req).await.unwrap();
@@ -1471,14 +1891,14 @@ mod tests {
     }
 
     #[test]
-    fn extract_thinking_handles_no_plan_tag() {
-        let raw = "the model failed to produce a plan";
-        assert_eq!(extract_thinking(raw), "the model failed to produce a plan");
+    fn extract_thinking_handles_no_tool_call_tag() {
+        let raw = "the model emitted pure prose this tick";
+        assert_eq!(extract_thinking(raw), "the model emitted pure prose this tick");
     }
 
     #[test]
     fn extract_thinking_trims_whitespace() {
-        let raw = "  thoughts here  \n\n<plan goal=\"x\"></plan>";
+        let raw = "  thoughts here  \n\n<tool_call>{\"name\":\"x\",\"arguments\":{}}</tool_call>";
         assert_eq!(extract_thinking(raw), "thoughts here");
     }
 
@@ -1591,31 +2011,92 @@ mod tests {
     }
 
     #[test]
-    fn tab_switching_via_ctrl_2_sets_debug_focus() {
+    fn ctrl_d_toggles_between_main_and_debug() {
         let mut state = UiState::default();
-        assert_eq!(state.tab, Tab::Chat);
+        assert_eq!(state.tab, Tab::Main);
         assert_eq!(state.focus, PaneFocus::Chat);
-        let _ = apply_key(&mut state, key_press(KeyCode::Char('2'), KeyModifiers::CONTROL));
+        let _ = apply_key(&mut state, key_press(KeyCode::Char('d'), KeyModifiers::CONTROL));
         assert_eq!(state.tab, Tab::Debug);
         assert_eq!(state.focus, PaneFocus::Neuromod);
-        let _ = apply_key(&mut state, key_press(KeyCode::Char('1'), KeyModifiers::CONTROL));
-        assert_eq!(state.tab, Tab::Chat);
+        let _ = apply_key(&mut state, key_press(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert_eq!(state.tab, Tab::Main);
         assert_eq!(state.focus, PaneFocus::Chat);
     }
 
     #[test]
     fn tab_cycles_focus_within_active_tab() {
         let mut state = UiState::default();
-        // chat tab order: Chat -> Thinking -> Log -> Chat
+        // main tab order: Chat -> ActiveTasks -> Goal -> Chat
         let _ = apply_key(&mut state, key_press(KeyCode::Tab, KeyModifiers::empty()));
-        assert_eq!(state.focus, PaneFocus::Thinking);
+        assert_eq!(state.focus, PaneFocus::ActiveTasks);
         let _ = apply_key(&mut state, key_press(KeyCode::Tab, KeyModifiers::empty()));
-        assert_eq!(state.focus, PaneFocus::Log);
+        assert_eq!(state.focus, PaneFocus::Goal);
         let _ = apply_key(&mut state, key_press(KeyCode::Tab, KeyModifiers::empty()));
         assert_eq!(state.focus, PaneFocus::Chat);
         // shift+tab walks backward.
         let _ = apply_key(&mut state, key_press(KeyCode::BackTab, KeyModifiers::empty()));
-        assert_eq!(state.focus, PaneFocus::Log);
+        assert_eq!(state.focus, PaneFocus::Goal);
+    }
+
+    #[test]
+    fn ctrl_t_jumps_to_thinking_and_esc_returns() {
+        let mut state = UiState::default();
+        assert_eq!(state.tab, Tab::Main);
+        let _ = apply_key(&mut state, key_press(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        assert_eq!(state.tab, Tab::Thinking);
+        // Esc on Thinking returns to the prior tab, doesn't quit.
+        let action = apply_key(&mut state, key_press(KeyCode::Esc, KeyModifiers::empty()));
+        assert_eq!(action, InputAction::None);
+        assert_eq!(state.tab, Tab::Main);
+    }
+
+    #[test]
+    fn vim_keys_scroll_when_focus_is_not_on_chat() {
+        let mut state = UiState::default();
+        let _ = apply_key(&mut state, key_press(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        // Push enough rows that the default 10-line viewport leaves room
+        // to scroll up.
+        for i in 0..50 {
+            state.executor.push(format!("row {i}"));
+        }
+        // Focus executor (3rd in cycle: Neuromod -> Plan -> Executor)
+        let _ = apply_key(&mut state, key_press(KeyCode::Tab, KeyModifiers::empty()));
+        let _ = apply_key(&mut state, key_press(KeyCode::Tab, KeyModifiers::empty()));
+        assert_eq!(state.focus, PaneFocus::Executor);
+        let _ = apply_key(&mut state, key_press(KeyCode::Char('k'), KeyModifiers::empty()));
+        assert!(state.scroll_executor.offset > 0);
+    }
+
+    #[test]
+    fn arrow_keys_scroll_focused_pane_on_either_tab() {
+        let mut state = UiState::default();
+        for i in 0..50 {
+            state.ingest_chat(format!("line {i}"));
+        }
+        // Chat tab: arrow Up scrolls the chat pane.
+        let _ = apply_key(&mut state, key_press(KeyCode::Up, KeyModifiers::empty()));
+        assert!(state.scroll_chat.offset > 0);
+        let _ = apply_key(&mut state, key_press(KeyCode::Down, KeyModifiers::empty()));
+        assert_eq!(state.scroll_chat.offset, 0);
+    }
+
+    #[test]
+    fn jk_routes_to_input_on_chat_and_to_scroll_on_debug() {
+        let mut state = UiState::default();
+
+        // On Chat tab, 'j' / 'k' fall through to the input typing path.
+        let _ = apply_key(&mut state, key_press(KeyCode::Char('k'), KeyModifiers::empty()));
+        let _ = apply_key(&mut state, key_press(KeyCode::Char('j'), KeyModifiers::empty()));
+        assert_eq!(state.input, "kj");
+        state.input.clear();
+
+        // On Debug tab they don't reach the input — they're scroll keys.
+        // (Whether the focused pane has scrollable content is a separate
+        // concern; the routing is the contract here.)
+        let _ = apply_key(&mut state, key_press(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        let _ = apply_key(&mut state, key_press(KeyCode::Char('k'), KeyModifiers::empty()));
+        let _ = apply_key(&mut state, key_press(KeyCode::Char('j'), KeyModifiers::empty()));
+        assert_eq!(state.input, "");
     }
 
     #[test]
@@ -1666,13 +2147,11 @@ mod tests {
         assert!(state.neuromod.is_none());
         state.ingest_neuromod(NeuromodSnapshot {
             arousal: 0.1,
-            tonic_reward: 0.0,
             mode: Mode::Wake,
             context_pressure: 0.5,
         });
         state.ingest_neuromod(NeuromodSnapshot {
             arousal: 0.9,
-            tonic_reward: 0.1,
             mode: Mode::Wake,
             context_pressure: 0.5,
         });
@@ -1683,7 +2162,6 @@ mod tests {
     fn plan_snapshot_from_plan_renders_tool_call_and_reason() {
         let plan = TracePlan {
             plan_id: PlanId::new(),
-            goal: "say hello".into(),
             steps: vec![Step {
                 action: Action {
                     tool_name: "user_message".into(),
@@ -1696,7 +2174,6 @@ mod tests {
         let snap = PlanSnapshot::from_plan(Some(&plan), 0);
         assert!(snap.active);
         assert_eq!(snap.cursor, 0);
-        assert_eq!(snap.goal, "say hello");
         assert_eq!(snap.steps.len(), 1);
         assert!(snap.steps[0].0.starts_with("user_message("));
         assert_eq!(snap.steps[0].1, "greet user");
@@ -1722,6 +2199,46 @@ mod tests {
             });
         }
         assert_eq!(state.executor.rows.len(), MAX_LOG_ROWS);
+    }
+
+    #[test]
+    fn read_doc_summary_omits_payload_and_keeps_path_and_progress() {
+        // 200 KB of fake content — must not appear in the summary.
+        let payload = "x".repeat(200_000);
+        let row = format_executor_row(&ExecutorEntry {
+            tool: "read_doc_chunk".into(),
+            args: json!({ "file_path": "/some/big/file.txt", "offset": 0 }),
+            output: json!({
+                "content": payload,
+                "next_offset": 4096,
+                "total_bytes": 200_000,
+                "eof": false,
+                "extractor": "utf8",
+                "notes": [],
+                "truncated_at_boundary": true,
+            }),
+            error: None,
+            latency_ms: 7,
+        });
+        assert!(row.contains("/some/big/file.txt"), "row: {row}");
+        assert!(row.contains("4096/200000B"), "row: {row}");
+        assert!(row.contains("[utf8]"), "row: {row}");
+        assert!(!row.contains("xxxx"), "raw payload leaked: {row}");
+        // The row stays bounded regardless of payload size.
+        assert!(row.len() < 500, "row not bounded: len={}", row.len());
+    }
+
+    #[test]
+    fn unknown_tool_summary_is_just_ok_for_object_output() {
+        let row = format_executor_row(&ExecutorEntry {
+            tool: "some_future_tool".into(),
+            args: json!({}),
+            output: json!({ "huge": "x".repeat(100_000) }),
+            error: None,
+            latency_ms: 1,
+        });
+        assert!(row.contains("some_future_tool · ok"), "row: {row}");
+        assert!(!row.contains("xxxx"), "raw payload leaked: {row}");
     }
 
     #[test]
@@ -1759,7 +2276,7 @@ mod tests {
     }
 
     #[test]
-    fn debug_tab_focus_cycles_through_four_panes() {
+    fn debug_tab_focus_cycles_through_five_panes() {
         let mut state = UiState::default();
         state.set_tab(Tab::Debug);
         let order = [
@@ -1767,6 +2284,7 @@ mod tests {
             PaneFocus::Plan,
             PaneFocus::Executor,
             PaneFocus::Amygdala,
+            PaneFocus::LastEpisode,
             PaneFocus::Neuromod,
         ];
         assert_eq!(state.focus, order[0]);

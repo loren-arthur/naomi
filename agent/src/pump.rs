@@ -19,13 +19,13 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex as TokioMutex;
 
 use naomi_inference::{
-    AdapterId, AmygdalaTrunk, ChatCompletionRequest, ChatMessage, ChatRole, Embedder, Planner,
+    AdapterId, AmygdalaTrunk, ChatCompletionRequest, ChatMessage, Embedder, Planner,
     PlannerAsJudge, SamplingConfig, SessionId,
 };
 use naomi_trace::{
-    AmygdalaStateCheckpoint, CycleId, EntityRef, EpisodeId, Event, HippoConsolidation, NapEnd,
-    NapStart, Payload, RelationRef, SleepCycleEnd, SleepCycleStart, SleepStatus, ThreadId,
-    TraceWriter, event::Clock,
+    AmygdalaStateCheckpoint, CycleId, EntityRef, EpisodeId, Event, EventId, HippoConsolidation,
+    Mode, NapEnd, NapStart, Payload, RelationRef, SleepCycleEnd, SleepCycleStart, SleepStatus,
+    ThreadId, TraceWriter, event::Clock,
 };
 use serde::Deserialize;
 use tracing::{info, warn};
@@ -36,6 +36,7 @@ use crate::config::{Config, OrchestratorError};
 use crate::cycle::{CycleCtx, run_cycle};
 use crate::executor::ToolRegistry;
 use crate::hippocampus::Hippocampus;
+use crate::job_registry::JobRegistry;
 use crate::lifecycle::{LifecycleHandle, LifecycleSignal};
 use crate::neuromod::NeuromodBus;
 use crate::sensor::Sensor;
@@ -54,6 +55,7 @@ pub struct PumpCtx<'a, P: ?Sized, E: ?Sized, A: ?Sized, H> {
     pub bus: &'a mut NeuromodBus,
     pub hippo: &'a mut H,
     pub tools: &'a ToolRegistry,
+    pub jobs: &'a Arc<JobRegistry>,
     pub thread_id: Option<ThreadId>,
     pub adapter_id: Option<AdapterId>,
     pub sensors: &'a mut Vec<Box<dyn Sensor>>,
@@ -96,36 +98,37 @@ where
             continue;
         }
 
-        // 2) Run one cycle per observation. Cycles are paced by planner
-        //    inference time; we never sleep between back-to-back cycles
-        //    when there is real work to do.
-        for obs in observations {
-            let mut cycle_ctx = CycleCtx {
-                config: ctx.config,
-                clock: ctx.clock,
-                trace: ctx.trace,
-                planner: ctx.planner,
-                embedder: ctx.embedder,
-                amygdala: ctx.amygdala,
-                session: ctx.session,
-                wm: ctx.wm,
-                bus: ctx.bus,
-                hippo: ctx.hippo,
-                tools: ctx.tools,
-                thread_id: ctx.thread_id,
-                adapter_id: ctx.adapter_id.clone(),
-                tui_bus: ctx.tui_bus.clone(),
-            };
-            run_cycle(&mut cycle_ctx, obs).await?;
+        // 2) One cycle per tick — the planner sees the whole bundle of
+        //    observations from this poll in a single call. Splitting a
+        //    tick into N cycles let the planner re-act on stale context
+        //    (heartbeat → planner → user line → planner sees its own
+        //    just-pushed reply → loops).
+        let mut cycle_ctx = CycleCtx {
+            config: ctx.config,
+            clock: ctx.clock,
+            trace: ctx.trace,
+            planner: ctx.planner,
+            embedder: ctx.embedder,
+            amygdala: ctx.amygdala,
+            session: ctx.session,
+            wm: ctx.wm,
+            bus: ctx.bus,
+            hippo: ctx.hippo,
+            tools: ctx.tools,
+            jobs: ctx.jobs,
+            thread_id: ctx.thread_id,
+            adapter_id: ctx.adapter_id.clone(),
+            tui_bus: ctx.tui_bus.clone(),
+        };
+        run_cycle(&mut cycle_ctx, observations).await?;
 
-            // 3) Check lifecycle after each cycle so naps / sleep / shutdown
-            //    take effect at the earliest safe point.
-            match ctx.lifecycle.take() {
-                LifecycleSignal::Continue => {}
-                LifecycleSignal::RequestNap => run_nap(ctx).await?,
-                LifecycleSignal::RequestSleep => run_sleep(ctx).await?,
-                LifecycleSignal::Shutdown => return Ok(()),
-            }
+        // 3) Check lifecycle after the cycle so naps / sleep / shutdown
+        //    take effect at the earliest safe point.
+        match ctx.lifecycle.take() {
+            LifecycleSignal::Continue => {}
+            LifecycleSignal::RequestNap => run_nap(ctx).await?,
+            LifecycleSignal::RequestSleep => run_sleep(ctx).await?,
+            LifecycleSignal::Shutdown => return Ok(()),
         }
     }
 }
@@ -137,6 +140,35 @@ where
 ///
 /// Continuity is best-effort: if the planner call fails the nap still
 /// completes, just with an empty summary and no re-seed turn.
+/// Flip the bus mode and emit a NeuromodSnapshot event so subscribers
+/// (TUI client, future trace consumers) see the transition. The bus's
+/// own mode field is the source of truth; we emit the snapshot so the
+/// SSE event stream reflects the change without callers having to poll.
+async fn announce_mode<P, E, A, H>(
+    ctx: &mut PumpCtx<'_, P, E, A, H>,
+    cycle_id: CycleId,
+    parent: Option<EventId>,
+    new_mode: Mode,
+) -> Result<EventId, OrchestratorError>
+where
+    P: ?Sized,
+    E: ?Sized,
+    A: ?Sized,
+{
+    ctx.bus.mode = new_mode;
+    let snap = ctx.bus.snapshot();
+    let ev = Event::new(
+        ctx.clock,
+        cycle_id,
+        parent,
+        ctx.thread_id,
+        Payload::NeuromodSnapshot(snap),
+    );
+    let id = ev.event_id;
+    ctx.trace.write(ev).await?;
+    Ok(id)
+}
+
 pub async fn run_nap<P, E, A, H>(
     ctx: &mut PumpCtx<'_, P, E, A, H>,
 ) -> Result<(), OrchestratorError>
@@ -156,7 +188,11 @@ where
             trigger_reason: "planner_decision".into(),
         }),
     );
+    let nap_start_id = start.event_id;
     ctx.trace.write(start).await?;
+    // Flip mode so the TUI's status header reflects "nap" while the
+    // summary call runs.
+    let _ = announce_mode(ctx, cycle_id, Some(nap_start_id), Mode::Nap).await?;
 
     // Ask the planner to summarize current WM into prose. This runs
     // before we clear, so the planner sees the live state.
@@ -169,15 +205,16 @@ where
         )
         .to_string();
     let user = ctx.wm.render_for_planner();
+    // `/no_think` suppresses Qwen3's `<think>...</think>` reasoning
+    // block; without it the block leaks into NapEnd.summary_text. Other
+    // model families ignore the token.
     let req = ChatCompletionRequest {
         naomi_id: ctx.config.naomi_id,
         adapter_id: None,
         system,
-        messages: vec![ChatMessage {
-            role: ChatRole::User,
-            content: user,
-        }],
+        messages: vec![ChatMessage::user(format!("{user}\n\n/no_think"))],
         response_schema: None,
+        tools: Vec::new(),
         sampling: SamplingConfig::default(),
     };
     let summary_text = match ctx.planner.propose(req).await {
@@ -224,8 +261,55 @@ where
         });
     }
 
+    // GC python_jobs/. Nap is when ephemeral state resets — completed
+    // job log dirs go away. In-flight jobs (still tracked in the
+    // JobRegistry) survive. Best-effort: a file-system error here
+    // should not bail nap.
+    if let Err(e) = gc_python_jobs(&ctx.config.data_dir, ctx.jobs.as_ref()).await {
+        warn!(error = %e, "nap: python_jobs gc skipped");
+    }
+
     persist_checkpoint(ctx, cycle_id).await;
 
+    // Restore Wake mode so the next cycle's planner sees the right
+    // posture and the TUI status header flips back.
+    let _ = announce_mode(ctx, cycle_id, None, Mode::Wake).await?;
+
+    Ok(())
+}
+
+/// Remove every `python_jobs/<job_id>/` directory whose `job_id` isn't
+/// in the live registry snapshot. Jobs that are still in flight at nap
+/// time keep their log dirs so an unfinished script's `tail -f`-able
+/// output isn't yanked out from under it. Persistent output that
+/// should outlive nap belongs in `scratch/`, not `python_jobs/`.
+async fn gc_python_jobs(
+    data_dir: &std::path::Path,
+    jobs: &JobRegistry,
+) -> std::io::Result<()> {
+    let root = data_dir.join("python_jobs");
+    let mut dir = match tokio::fs::read_dir(&root).await {
+        Ok(d) => d,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let live: std::collections::HashSet<String> = jobs
+        .snapshot()
+        .await
+        .into_iter()
+        .map(|j| j.job_id.to_string())
+        .collect();
+    while let Some(entry) = dir.next_entry().await? {
+        let name = entry.file_name();
+        let name_str = match name.to_str() {
+            Some(s) => s,
+            None => continue,
+        };
+        if live.contains(name_str) {
+            continue;
+        }
+        let _ = tokio::fs::remove_dir_all(entry.path()).await;
+    }
     Ok(())
 }
 
@@ -274,10 +358,12 @@ struct ConsolidatedRelation {
     kind: String,
 }
 
-const CONSOLIDATION_SYSTEM: &str = "You are Naomi, taking a nap. Re-read the just-completed \
-task's episodes with the benefit of knowing how they ended. Refine each episode's summary, \
-extract tags, and identify entities and relations. Output JSON only — one entry per episode \
-listed in the prompt. Use the exact episode_id strings from the prompt verbatim.";
+const CONSOLIDATION_SYSTEM: &str = "You are taking a nap, refining your own past episodes. \
+You are NOT continuing any user task — you are annotating finished history. \
+Re-read each episode below with the benefit of knowing how it ended. Refine its summary, \
+extract tags, and identify entities and relations. \
+Output a single JSON object and NOTHING ELSE — no prose, no commentary, no `<think>` blocks. \
+Begin your reply with `{`. Use the exact episode_id strings from the prompt verbatim.";
 
 /// Pull the recent thread's episodes from the hippocampus, ask the
 /// planner for refined summaries + tags + entities + relations, write
@@ -314,11 +400,11 @@ where
             .prompts
             .get_or("nap_consolidation", CONSOLIDATION_SYSTEM)
             .to_string(),
-        messages: vec![ChatMessage {
-            role: ChatRole::User,
-            content: prompt,
-        }],
+        // `/no_think` disables Qwen3's `<think>...</think>` reasoning
+        // block so the budget goes to JSON, not prose.
+        messages: vec![ChatMessage::user(format!("{prompt}\n\n/no_think"))],
         response_schema: None,
+        tools: Vec::new(),
         sampling: SamplingConfig {
             temperature: 0.2,
             top_p: 0.9,
@@ -340,6 +426,12 @@ where
     let valid_ids: std::collections::HashMap<String, EpisodeId> = recent
         .iter()
         .map(|ep| (ep.episode_id.to_string(), ep.episode_id))
+        .collect();
+    // Lookup for the original HippoWrite event_id keyed by episode, used as
+    // parent_id on the back-fill HippoConsolidation event.
+    let parent_lookup: std::collections::HashMap<EpisodeId, Option<EventId>> = recent
+        .iter()
+        .map(|ep| (ep.episode_id, ep.original_hippo_write_id))
         .collect();
 
     let mut applied = 0usize;
@@ -386,11 +478,13 @@ where
             .await
             .map_err(|e| OrchestratorError::Hippocampus(e.to_string()))?;
 
-        // Append the back-fill annotation to the trace.
+        // Append the back-fill annotation to the trace, parented at the
+        // original HippoWrite so reflection / replay walkers can join cleanly.
+        let parent_id = parent_lookup.get(&episode_id).copied().flatten();
         let ev = Event::new(
             ctx.clock,
             cycle_id,
-            None,
+            parent_id,
             ctx.thread_id,
             Payload::HippoConsolidation(HippoConsolidation {
                 episode_id,
@@ -492,6 +586,7 @@ where
             checkpoint_ref: String::new(),
         }),
     );
+    let sleep_start_id = start.event_id;
     ctx.trace.write(start).await?;
     ctx.trace.fsync().await?;
 
@@ -501,7 +596,13 @@ where
     ctx.wm.nap_clear();
     ctx.bus.reset_to_baseline();
 
+    // Flip mode to Sleep so the TUI's status header reflects what's
+    // happening. Subscribers see this on the SSE event stream right
+    // after SleepCycleStart.
+    let _ = announce_mode(ctx, cycle_id, Some(sleep_start_id), Mode::Sleep).await?;
+
     let judge = PlannerAsJudge(ctx.planner);
+    let personality = ctx.config.prompts.get_or("personality", "");
     let mut sleep_ctx = sleep::SleepCtx {
         naomi_id: ctx.config.naomi_id,
         data_dir: &ctx.config.data_dir,
@@ -514,6 +615,7 @@ where
         supervisor: ctx.supervisor.as_deref_mut(),
         thread_id: ctx.thread_id,
         cycle_id,
+        personality,
     };
 
     let (status, eligibility_ratio, mean_div) = match sleep::run(&mut sleep_ctx).await {
@@ -559,6 +661,10 @@ where
     persist_checkpoint(ctx, cycle_id).await;
 
     *ctx.last_sleep.lock().await = Some(Instant::now());
+
+    // Restore Wake so the next cycle is correctly posed. Emit a
+    // NeuromodSnapshot so the TUI flips its status header back.
+    let _ = announce_mode(ctx, cycle_id, None, Mode::Wake).await?;
 
     Ok(())
 }
@@ -683,6 +789,7 @@ mod tests {
         let mut bus = NeuromodBus::default();
         let mut hippo = InMemoryHippocampus::new(8);
         let tools = ToolRegistry::new();
+        let (jobs, _completions) = JobRegistry::new();
         let mut sensors: Vec<Box<dyn Sensor>> = Vec::new();
 
         let mut ctx = PumpCtx {
@@ -697,6 +804,7 @@ mod tests {
             bus: &mut bus,
             hippo: &mut hippo,
             tools: &tools,
+            jobs: &jobs,
             thread_id: None,
             adapter_id: None,
             sensors: &mut sensors,

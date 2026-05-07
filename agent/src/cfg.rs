@@ -17,7 +17,18 @@ use thiserror::Error;
 use tracing::info;
 
 use crate::sleep::training::TrainingMode;
-use crate::supervisor::{ChildSpec, Supervisor};
+use crate::supervisor::{ChildSpec, Supervisor, ggml_type_code};
+
+/// Replace the value following `flag` in `args`, if present. Used to
+/// override a default child-spec arg from naomi.toml without rebuilding
+/// the whole spec.
+fn set_arg_after(args: &mut [String], flag: &str, value: &str) {
+    if let Some(i) = args.iter().position(|a| a == flag) {
+        if let Some(slot) = args.get_mut(i + 1) {
+            *slot = value.to_string();
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum CfgError {
@@ -40,6 +51,7 @@ pub struct NaomiCfg {
     pub amygdala: AmygdalaCfg,
     pub trainer: TrainerCfg,
     pub ui: UiCfg,
+    pub worker: WorkerCfg,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -57,6 +69,17 @@ pub struct PlannerCfg {
     /// you want sleep-time VRAM management (planner stopped during
     /// training, restarted after).
     pub manage: bool,
+    /// Server-side context window the planner is launched with. Sets
+    /// `--n_ctx` on llama.cpp's server. Hard wall on
+    /// `prompt_tokens + generated_tokens`. KV cache scales linearly —
+    /// 16K is a comfortable middle ground for a 4090 16GB with
+    /// planner + amygdala + embedder co-resident at wake.
+    pub n_ctx: Option<u32>,
+    /// KV cache element type: `"fp16"` (default), `"q8_0"`, `"q4_0"`.
+    /// Trades small quality loss for big VRAM savings — `q8_0` roughly
+    /// halves KV memory and lets a 4090 16GB host 64K context. Maps to
+    /// `--type_k` / `--type_v` on llama.cpp's server.
+    pub kv_quant: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -68,6 +91,13 @@ pub struct EmbedderCfg {
     /// Embedding dimension. Must match whatever the embedder produces.
     /// Default 1024 matches bge-m3 and the stub embedder.
     pub dim: Option<u32>,
+    /// `true`: spawn the embedder as a managed subprocess (mirrors the
+    /// planner). Stopped during sleep-time training so its VRAM is
+    /// available to the trainer; brought back afterwards.
+    pub manage: bool,
+    /// Server-side context window for the embedder. Sets `--n_ctx`.
+    /// bge-m3's max input is 8192 — no benefit to going higher.
+    pub n_ctx: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -89,10 +119,32 @@ pub struct TrainerCfg {
     pub mode: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct UiCfg {
     pub tui: bool,
+}
+
+impl Default for UiCfg {
+    fn default() -> Self {
+        Self { tui: true }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct WorkerCfg {
+    /// Unix user the tool worker subprocess runs as. When set, naomi
+    /// invokes `sudo -n -u <user>` to drop privileges before exec'ing
+    /// the worker; the kernel then enforces the trace/memory/weights
+    /// boundary against any filesystem call the worker makes (including
+    /// from `python` and `edit_file`). Requires a `NOPASSWD` sudoers
+    /// entry for the orchestrator user → `<user>`. Unset = same-user
+    /// spawn (no privilege drop).
+    ///
+    /// Overridable at runtime by the `NAOMI_WORKER_AS` environment
+    /// variable, which takes precedence.
+    pub run_as: Option<String>,
 }
 
 impl NaomiCfg {
@@ -141,15 +193,55 @@ impl NaomiCfg {
     /// Build a `Supervisor` matching `manage = true` flags. Returns
     /// `None` if nothing is managed.
     pub fn build_supervisor(&self) -> Option<Supervisor> {
-        if !(self.planner.manage || self.amygdala.manage) {
+        if !(self.planner.manage || self.amygdala.manage || self.embedder.manage) {
             return None;
         }
         let mut sup = Supervisor::new();
         if self.planner.manage {
-            sup = sup.with_planner(ChildSpec::planner_default());
+            let mut spec = ChildSpec::planner_default();
+            if let Some(n_ctx) = self.planner.n_ctx {
+                set_arg_after(&mut spec.args, "--n_ctx", &n_ctx.to_string());
+            }
+            if let Some(quant) = &self.planner.kv_quant {
+                // `llama_cpp.server`'s `--type_k` / `--type_v` take
+                // integer GGML type codes; we accept friendly names
+                // and translate. Unknown names log a warning at
+                // build_supervisor time and otherwise leave the
+                // default (fp16) untouched.
+                match ggml_type_code(quant) {
+                    Some(code) => {
+                        spec.args.push("--type_k".into());
+                        spec.args.push(code.to_string());
+                        spec.args.push("--type_v".into());
+                        spec.args.push(code.to_string());
+                        // Quantized KV cache requires Flash Attention
+                        // (codes other than fp32=0 / fp16=1); enable
+                        // it automatically so the user doesn't hit the
+                        // generic "Failed to create llama_context".
+                        if code != 0 && code != 1 {
+                            spec.args.push("--flash_attn".into());
+                            spec.args.push("true".into());
+                        }
+                    }
+                    None => {
+                        info!(
+                            quant = %quant,
+                            "[planner] kv_quant not a known type name; ignoring (default fp16 stays in effect)"
+                        );
+                    }
+                }
+            }
+            sup = sup.with_planner(spec);
         }
         if self.amygdala.manage {
             sup = sup.with_amygdala(ChildSpec::amygdala_default());
+        }
+        if self.embedder.manage {
+            let mut spec = ChildSpec::embedder_default();
+            if let Some(n_ctx) = self.embedder.n_ctx {
+                set_arg_after(&mut spec.args, "--n_ctx", &n_ctx.to_string());
+            }
+            sup = sup.with_embedder(spec);
         }
         Some(sup)
     }
@@ -164,6 +256,18 @@ impl NaomiCfg {
         if self.planner.manage {
             let host = std::env::var("NAOMI_PLANNER_HOST").unwrap_or_else(|_| "127.0.0.1".into());
             let port = std::env::var("NAOMI_PLANNER_PORT").unwrap_or_else(|_| "8000".into());
+            return Some(format!("http://{host}:{port}"));
+        }
+        None
+    }
+
+    pub fn embedder_url(&self) -> Option<String> {
+        if let Some(url) = &self.embedder.url {
+            return Some(url.clone());
+        }
+        if self.embedder.manage {
+            let host = std::env::var("NAOMI_EMBEDDER_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+            let port = std::env::var("NAOMI_EMBEDDER_PORT").unwrap_or_else(|_| "8002".into());
             return Some(format!("http://{host}:{port}"));
         }
         None
@@ -194,14 +298,23 @@ const STARTER_TOML: &str = r#"# naomi.toml — single config for the wake binary
 #                  NAOMI_PLANNER_* env vars (see scripts/serve-planner.sh).
 enabled = false
 manage  = false
-# url   = "http://127.0.0.1:8000"
-# model = "/home/<you>/.naomi/models/Qwen3-14B-Q4_K_M.gguf"
+# url      = "http://127.0.0.1:8000"
+# model    = "/home/<you>/.naomi/models/Qwen3-14B-Q4_K_M.gguf"
+# n_ctx    = 16384  # KV cache wall: prompt + output.
+# kv_quant = "q8_0" # halves KV memory; pair with bigger n_ctx (e.g. 65536).
 
 [embedder]
+# enabled = true → real embedder over HTTP.
+# manage  = true → naomi spawns the embedder as a child process and
+#                  stops/restarts it around sleep-time training so the
+#                  trainer can claim its VRAM. Defaults read
+#                  NAOMI_EMBEDDER_* env vars.
 enabled = false
-# url   = "http://127.0.0.1:8001"
+manage  = false
+# url   = "http://127.0.0.1:8002"
 # model = "BAAI/bge-m3"
 # dim   = 1024
+# n_ctx = 8192
 
 [amygdala]
 enabled = false
@@ -216,7 +329,29 @@ manage  = false
 # mode   = "mock"
 
 [ui]
-tui = false
+# TUI on by default; pass `--headless` on the CLI to force a plain
+# stdin/stdout chat (useful for tests and piping).
+tui = true
+
+[worker]
+# Unix user the tool worker (python, edit_file, read_file, ...) runs
+# as. With `run_as` set, naomi spawns the worker via `sudo -n -u <user>`
+# so the kernel — not the orchestrator — enforces what the worker can
+# touch. Trace, memory, and weights stay owned by the orchestrator's
+# UID and are physically out of reach for skill subprocesses.
+#
+# Setup (one time):
+#   sudo useradd --system --shell /usr/sbin/nologin naomi
+#   sudo usermod -aG naomi $USER     # so you can read skill output
+#   setfacl -m u:naomi:x ~           # let naomi traverse to data dir
+#   mkdir -p <data_dir>/{skills,scratch,run,python_jobs,pip_logs,venv}
+#   sudo chown -R naomi:naomi <data_dir>/{skills,scratch,run,python_jobs,pip_logs,venv}
+#   sudo chmod 0750 <data_dir>/{skills,scratch,run,python_jobs,pip_logs,venv}
+#   # /etc/sudoers.d/naomi-worker (visudo):
+#   <you> ALL=(naomi) NOPASSWD: /path/to/naomi --mode worker *
+#
+# Leave commented for a same-user spawn (no privilege split).
+# run_as = "naomi"
 "#;
 
 #[cfg(test)]

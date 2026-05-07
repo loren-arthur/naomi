@@ -8,7 +8,7 @@ This is the binding doc; per-component detail lives in sibling files.
 
 | Mode | Duration | What runs | Effect |
 |---|---|---|---|
-| **Nap** | seconds | Inter-task reset: clear Tier 1 + Tier 2; reset `arousal` and `tonic_reward` to baseline. Long-term stores untouched. | Wake resumes on a clean slate |
+| **Nap** | seconds | Inter-task reset: clear Tier 1 + Tier 2; reset `arousal` to baseline. Long-term stores untouched. | Wake resumes on a clean slate |
 | **Sleep** | hours | Phases below. | `mode` flips; wake yields fully |
 
 Both are user-invoked. Nap is *not* a strict subset of sleep — they have disjoint jobs (nap = clear ephemeral state, sleep = train and label). See [nap.md](nap.md). The rest of this doc is about full sleep.

@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
-use naomi_trace::{CycleId, Event, EventId, HippoWrite, Payload};
+use naomi_trace::{CycleId, EpisodeWrite, Event, EventId, HippoWrite, Payload};
 use thiserror::Error;
 use tokio::fs;
 
@@ -39,6 +39,13 @@ pub struct Episode {
     /// Optional summary text from the cycle's `HippoWrite`. `None` when
     /// the cycle did not write to the hippocampus.
     pub summary: Option<String>,
+    /// Snapshot of `prompts/goals.txt` as it stood when the cycle's
+    /// `EpisodeWrite` was emitted. The supervisory unit for reflection:
+    /// `goal_progress` labels score the cycle's outcome against this text.
+    /// Empty when the cycle didn't emit an `EpisodeWrite` (older traces or
+    /// idle cycles) — reflection treats that as "score on novelty /
+    /// curiosity instead of goal-progress."
+    pub goals_snapshot: String,
     /// All trace events emitted during the cycle, in arrival order.
     pub events: Vec<Event>,
 }
@@ -120,6 +127,32 @@ pub async fn load_events(dir: &Path) -> Result<Vec<Event>, ReplayError> {
     Ok(out)
 }
 
+/// Walk raw events for the wall-clock timestamp of the most recent
+/// `SleepCycleStart`. `None` when no prior sleep has run.
+pub fn last_sleep_cutoff(events: &[Event]) -> Option<DateTime<Utc>> {
+    events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            Payload::SleepCycleStart(_) => Some(e.timestamp_wall),
+            _ => None,
+        })
+        .max()
+}
+
+/// Drop episodes that started at or before `cutoff`. Used by
+/// `ReflectionMode::IncrementalOnly` to scope reflection to "wake
+/// cycles since last sleep". When `cutoff` is `None` (first-ever
+/// sleep) every episode passes through.
+pub fn filter_since(episodes: Vec<Episode>, cutoff: Option<DateTime<Utc>>) -> Vec<Episode> {
+    let Some(cutoff) = cutoff else {
+        return episodes;
+    };
+    episodes
+        .into_iter()
+        .filter(|ep| ep.started_at > cutoff)
+        .collect()
+}
+
 /// Group events by `cycle_id` preserving arrival order; pull
 /// `HippoWrite::replay_priority` as the cycle's score when present.
 /// Cycles with neither a `HippoWrite` nor any external work are filtered
@@ -140,18 +173,41 @@ pub fn build_episodes(events: Vec<Event>) -> Vec<Episode> {
         let evs = by_cycle.remove(&cid).expect("inserted above");
         let started_at = evs.first().map(|e| e.timestamp_wall).unwrap_or_else(Utc::now);
 
+        // Prefer EpisodeWrite (the new per-step write); fall back to
+        // legacy HippoWrite for older traces. Take the maximum priority
+        // across all Episodes in the cycle so multi-step cycles are
+        // ranked by their most-salient step. Also pull the goal snapshot
+        // off whichever EpisodeWrite we end up taking — `goals.txt`
+        // doesn't change inside a cycle, so any EpisodeWrite carries the
+        // same text, but tying it to the chosen one keeps the bookkeeping
+        // simple.
         let mut priority: Option<f32> = None;
         let mut summary: Option<String> = None;
+        let mut goals_snapshot = String::new();
         for ev in &evs {
-            if let Payload::HippoWrite(HippoWrite {
-                replay_priority,
-                summary_text,
-                ..
-            }) = &ev.payload
-            {
-                priority = Some(*replay_priority);
-                summary = Some(summary_text.clone());
-                break;
+            match &ev.payload {
+                Payload::EpisodeWrite(EpisodeWrite {
+                    replay_priority,
+                    summary_text,
+                    goals_snapshot: g,
+                    ..
+                }) => {
+                    let take = priority.map(|p| *replay_priority > p).unwrap_or(true);
+                    if take {
+                        priority = Some(*replay_priority);
+                        summary = Some(summary_text.clone());
+                        goals_snapshot = g.clone();
+                    }
+                }
+                Payload::HippoWrite(HippoWrite {
+                    replay_priority,
+                    summary_text,
+                    ..
+                }) if priority.is_none() => {
+                    priority = Some(*replay_priority);
+                    summary = Some(summary_text.clone());
+                }
+                _ => {}
             }
         }
 
@@ -193,6 +249,7 @@ pub fn build_episodes(events: Vec<Event>) -> Vec<Episode> {
             // mid-tier so unwritten cycles don't dominate the queue.
             replay_priority: priority.unwrap_or(0.5),
             summary,
+            goals_snapshot,
             events: evs,
         });
     }
@@ -471,8 +528,17 @@ mod tests {
     #[tokio::test]
     async fn load_events_reads_real_trace() {
         // Smoke-test the loader against the captured trace, if present.
+        // Skip if the events dir is missing or empty — wiping it for a
+        // fresh-start run is a normal operational state.
         let dir = Path::new("/home/loren/repo/naomi/naomi-data");
-        if !dir.join("events").exists() {
+        let events_dir = dir.join("events");
+        if !events_dir.exists() {
+            return;
+        }
+        let has_files = std::fs::read_dir(&events_dir)
+            .map(|mut rd| rd.next().is_some())
+            .unwrap_or(false);
+        if !has_files {
             return;
         }
         let evs = load_events(dir).await.expect("load");

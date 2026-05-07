@@ -175,7 +175,11 @@ impl RecoveryState {
                 if let Some(pending) = self.pending_call.take() {
                     if pending.tool == result.tool {
                         let outcome = render_outcome(&result.tool, &result.output, &result.error);
-                        self.pending_wm.apply_executor_result(outcome);
+                        // Recovery doesn't have the per-Episode amygdala
+                        // signals to compute salience; treat replayed
+                        // outcomes as neutral for eviction tie-breaking.
+                        self.pending_wm.record_episode(outcome, 0.0);
+                        self.pending_wm.mark_cursor_done();
                     } else {
                         // Mismatched pair — be defensive: ignore the
                         // result rather than corrupting WM.
@@ -213,7 +217,6 @@ impl RecoveryState {
             }
             Payload::NeuromodSnapshot(snap) => {
                 self.bus.arousal = snap.arousal;
-                self.bus.tonic_reward = snap.tonic_reward;
                 self.bus.mode = snap.mode;
                 self.bus.context_pressure = snap.context_pressure;
             }
@@ -229,15 +232,20 @@ impl RecoveryState {
             | Payload::Interrupt(_)
             | Payload::Override(_)
             | Payload::HippoWrite(_)
+            | Payload::EpisodeWrite(_)
             | Payload::NapStart(_)
             | Payload::SleepCycleStart(_)
             | Payload::Reflection(_)
             | Payload::OutcomeLabel(_)
             | Payload::PlannerPreference(_)
             | Payload::TrainingRun(_)
+            | Payload::TrunkSwap(_)
             | Payload::HippoConsolidation(_)
             | Payload::EpisodeBoundary(_)
-            | Payload::JudgmentDivergence(_) => {}
+            | Payload::JudgmentDivergence(_)
+            | Payload::ReflectionPromptStats(_)
+            | Payload::SleepPhase(_)
+            | Payload::SleepProgress(_) => {}
         }
     }
 
@@ -261,16 +269,28 @@ impl RecoveryState {
     }
 }
 
-/// Mirrors `cycle::render_outcome` so the recovered `recent_outcomes`
-/// strings byte-match what the live cycle would have written.
+/// Mirrors `cycle::render_outcome` (including its WM-bound) so recovery
+/// reseeds `recent_outcomes` with the same shape and size the live
+/// cycle would produce. Without the cap, an old trace containing huge
+/// `read_doc_chunk` payloads can blow the planner's context window
+/// the moment the first post-recovery cycle ticks.
+const WM_OUTCOME_MAX_CHARS: usize = 1200;
+
 fn render_outcome(
     tool: &str,
     output: &serde_json::Value,
     error: &Option<naomi_trace::ErrorInfo>,
 ) -> String {
-    match error {
+    let body = match error {
         Some(err) => format!("{} failed: {} - {}", tool, err.kind, err.message),
         None => format!("{} ok: {}", tool, output),
+    };
+    if body.chars().count() <= WM_OUTCOME_MAX_CHARS {
+        body
+    } else {
+        let head: String = body.chars().take(WM_OUTCOME_MAX_CHARS).collect();
+        let elided = body.chars().count() - WM_OUTCOME_MAX_CHARS;
+        format!("{head}…<{elided} chars elided>")
     }
 }
 
@@ -341,7 +361,6 @@ mod tests {
             Payload::PlanCommit(PlanCommit {
                 plan: Plan {
                     plan_id: PlanId::new(),
-                    goal: "respond to user".into(),
                     steps: vec![Step {
                         action: Action {
                             tool_name: "user_message".into(),
@@ -381,6 +400,7 @@ mod tests {
                 output: json!({"delivered": true}),
                 error: None,
                 latency_ms: 1,
+                job_id: None,
             }),
         )
     }

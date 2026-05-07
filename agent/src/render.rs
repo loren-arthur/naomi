@@ -32,6 +32,7 @@ pub fn render_for_amygdala(event: &Event) -> Option<RenderedEvent> {
         | Payload::NeuromodSnapshot(_)
         | Payload::WorkingMemoryUpdate(_)
         | Payload::HippoWrite(_)
+        | Payload::EpisodeWrite(_)
         | Payload::HippoRetrievalAnnotation(_)
         | Payload::CycleEnd(_)
         | Payload::NapStart(_)
@@ -41,10 +42,14 @@ pub fn render_for_amygdala(event: &Event) -> Option<RenderedEvent> {
         | Payload::OutcomeLabel(_)
         | Payload::PlannerPreference(_)
         | Payload::TrainingRun(_)
+        | Payload::TrunkSwap(_)
         | Payload::SleepCycleEnd(_)
         | Payload::HippoConsolidation(_)
         | Payload::EpisodeBoundary(_)
-        | Payload::JudgmentDivergence(_) => return None,
+        | Payload::JudgmentDivergence(_)
+        | Payload::ReflectionPromptStats(_)
+        | Payload::SleepPhase(_)
+        | Payload::SleepProgress(_) => return None,
     };
     Some(RenderedEvent {
         kind: kind.to_string(),
@@ -76,7 +81,7 @@ fn render_proposal(p: &PlannerProposal) -> String {
     s.push_str(&p.reasoning_text);
     s.push('\n');
     for (i, plan) in p.candidates.iter().enumerate() {
-        s.push_str(&format!("candidate {i} goal: {}\n", plan.goal));
+        s.push_str(&format!("candidate {i}:\n"));
         for (j, step) in plan.steps.iter().enumerate() {
             s.push_str(&format!(
                 "  step {j}: {}({}) because: {}\n",
@@ -88,7 +93,7 @@ fn render_proposal(p: &PlannerProposal) -> String {
 }
 
 fn render_commit(c: &PlanCommit) -> String {
-    let mut s = format!("goal: {}\n", c.plan.goal);
+    let mut s = String::new();
     for (i, step) in c.plan.steps.iter().enumerate() {
         s.push_str(&format!(
             "step {i}: {}({}) because: {}\n",

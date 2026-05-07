@@ -61,6 +61,9 @@ pub enum ReadoutKind {
     Input,
     /// After feeding a hypothetical `(action, expected_outcome)` continuation.
     Candidate { idx: u32 },
+    /// After ingesting an `ExecutorResult`. Closes the CBT loop; recorded
+    /// inline on the resulting `EpisodeWrite`.
+    Outcome,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

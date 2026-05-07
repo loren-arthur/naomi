@@ -1,39 +1,19 @@
-//! Lifecycle tools: `wait`, `take_nap`, `start_sleep`, `shutdown`.
+//! Lifecycle tools: `take_nap`, `start_sleep`.
 //!
-//! These are the actions the planner picks when there's nothing to do
-//! ("wait"), context is full ("take_nap"), it's time for consolidation
-//! ("start_sleep"), or it's time to stop ("shutdown"). They write the
-//! requested transition into a `LifecycleHandle` that the pump reads
-//! after the cycle completes.
-
-use std::collections::HashMap;
+//! These are the actions the planner picks when context is full
+//! (`take_nap`) or it's time for consolidation (`start_sleep`). They
+//! write the requested transition into a `LifecycleHandle` that the
+//! pump reads after the cycle completes.
+//!
+//! "Do nothing this tick" is not a tool — it's the absence of any
+//! tool call. The cycle treats an empty plan as idle and re-engages on
+//! the next observation.
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use crate::executor::{Tool, ToolError, ToolKind};
 use crate::lifecycle::{LifecycleHandle, LifecycleSignal};
-
-pub struct WaitTool;
-
-#[async_trait]
-impl Tool for WaitTool {
-    fn name(&self) -> &str {
-        "wait"
-    }
-    fn description(&self) -> &str {
-        "Take no external action this cycle. Use when nothing is pressing."
-    }
-    fn args_schema(&self) -> Value {
-        json!({ "type": "object", "properties": {}, "additionalProperties": false })
-    }
-    fn parse_call(&self, _attrs: HashMap<String, String>, _body: String) -> Result<Value, ToolError> {
-        Ok(json!({}))
-    }
-    async fn execute(&self, _args: Value) -> Result<Value, ToolError> {
-        Ok(json!({ "waited": true }))
-    }
-}
 
 pub struct TakeNapTool {
     handle: LifecycleHandle,
@@ -63,21 +43,6 @@ impl Tool for TakeNapTool {
                 "reason": { "type": "string" }
             }
         })
-    }
-    fn parse_call(&self, attrs: HashMap<String, String>, body: String) -> Result<Value, ToolError> {
-        let reason = attrs
-            .get("reason")
-            .cloned()
-            .or_else(|| {
-                let trimmed = body.trim();
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed.to_string())
-                }
-            })
-            .unwrap_or_else(|| "planner_decision".to_string());
-        Ok(json!({ "reason": reason }))
     }
     async fn execute(&self, args: Value) -> Result<Value, ToolError> {
         self.handle.request(LifecycleSignal::RequestNap);
@@ -117,21 +82,6 @@ impl Tool for StartSleepTool {
                 "reason": { "type": "string" }
             }
         })
-    }
-    fn parse_call(&self, attrs: HashMap<String, String>, body: String) -> Result<Value, ToolError> {
-        let reason = attrs
-            .get("reason")
-            .cloned()
-            .or_else(|| {
-                let trimmed = body.trim();
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed.to_string())
-                }
-            })
-            .unwrap_or_else(|| "planner_decision".to_string());
-        Ok(json!({ "reason": reason }))
     }
     async fn execute(&self, args: Value) -> Result<Value, ToolError> {
         self.handle.request(LifecycleSignal::RequestSleep);

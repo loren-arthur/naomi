@@ -12,7 +12,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use thiserror::Error;
 use tokio::fs::{self, File, OpenOptions};
 use tokio::io::{AsyncWriteExt, BufWriter};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::event::Event;
@@ -36,6 +36,9 @@ enum Cmd {
 pub struct TraceWriter {
     tx: mpsc::Sender<Cmd>,
     task: Option<JoinHandle<()>>,
+    /// Optional fan-out for in-process subscribers (e.g. the IPC server).
+    /// Cloned on `subscribe()`; senders survive subscriber drops.
+    tee: Option<broadcast::Sender<Event>>,
 }
 
 impl TraceWriter {
@@ -43,16 +46,36 @@ impl TraceWriter {
     /// `capacity` is the bound on the in-flight queue; the wake loop blocks
     /// when full rather than dropping events.
     pub async fn open(dir: impl Into<PathBuf>, capacity: usize) -> Result<Self, WriteError> {
+        Self::open_with_tee(dir, capacity, None).await
+    }
+
+    /// Open the writer with an optional broadcast fan-out. Every event
+    /// successfully written to disk is also broadcast to subscribers.
+    /// Subscribers are best-effort: the trace's durability does not
+    /// depend on whether anyone is listening.
+    pub async fn open_with_tee(
+        dir: impl Into<PathBuf>,
+        capacity: usize,
+        tee: Option<broadcast::Sender<Event>>,
+    ) -> Result<Self, WriteError> {
         let dir = dir.into();
         let events_dir = dir.join("events");
         fs::create_dir_all(&events_dir).await?;
 
         let (tx, rx) = mpsc::channel(capacity);
-        let task = tokio::spawn(run(events_dir, rx));
+        let task = tokio::spawn(run(events_dir, rx, tee.clone()));
         Ok(Self {
             tx,
             task: Some(task),
+            tee,
         })
+    }
+
+    /// Get a fresh subscriber to the broadcast fan-out, if one was
+    /// configured at open time. Each subscriber sees only events
+    /// written *after* it subscribes.
+    pub fn subscribe(&self) -> Option<broadcast::Receiver<Event>> {
+        self.tee.as_ref().map(|s| s.subscribe())
     }
 
     /// Append an event. Awaits if the queue is full (back-pressure, not drop).
@@ -149,15 +172,27 @@ async fn handle_write(
     Ok(())
 }
 
-async fn run(events_dir: PathBuf, mut rx: mpsc::Receiver<Cmd>) {
+async fn run(
+    events_dir: PathBuf,
+    mut rx: mpsc::Receiver<Cmd>,
+    tee: Option<broadcast::Sender<Event>>,
+) {
     let mut active: Option<ActiveFile> = None;
     while let Some(cmd) = rx.recv().await {
         match cmd {
-            Cmd::Write(event) => {
-                if let Err(err) = handle_write(&mut active, &events_dir, event).await {
+            Cmd::Write(event) => match handle_write(&mut active, &events_dir, event.clone()).await {
+                Ok(()) => {
+                    if let Some(tee) = &tee {
+                        // `send` returns Err only if there are no
+                        // subscribers; that's normal at startup and
+                        // not a failure.
+                        let _ = tee.send(event);
+                    }
+                }
+                Err(err) => {
                     eprintln!("naomi-trace: write failed: {err}");
                 }
-            }
+            },
             Cmd::Fsync(ack) => {
                 let _ = ack.send(fsync_active(&mut active).await);
             }
@@ -206,7 +241,6 @@ mod tests {
             Payload::PlanCommit(PlanCommit {
                 plan: Plan {
                     plan_id: PlanId::new(),
-                    goal: "answer the user".into(),
                     steps: vec![Step {
                         action: Action {
                             tool_name: "message".into(),
