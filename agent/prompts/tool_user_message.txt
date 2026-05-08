@@ -1,1 +1,0 @@
-user_message — Send a message to the user. The text inside the tag is the message body.

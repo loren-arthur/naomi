@@ -11,9 +11,10 @@
 //!  - the `TuiBus` is the Arc-cloneable hub of mpsc senders.
 //!  - the `TuiSensor` is registered alongside `ClockSensor` instead of
 //!    `StdinChat` so the cycle picks up user lines from the input field.
-//!  - the `BusUserMessageTool` wraps the existing `UserMessageTool` and
-//!    pushes Naomi's words into the chat pane before delegating, so
-//!    nothing in the cycle / tool plumbing needs to know the TUI exists.
+//!  - the cycle wires `chat_tx` into a `SpeechSink::Bus` variant so any
+//!    free-text Naomi emits (anything outside `<think>` and `<tool_call>`)
+//!    flows into the chat pane without the cycle / tool plumbing having
+//!    to know the TUI exists.
 //!  - the `TappedPlanner` wraps the chosen `Planner` and ships the
 //!    free-form thinking prefix (everything before the first `<tool_call>`
 //!    block) into the thinking pane on every `propose` call.
@@ -57,7 +58,6 @@ use tracing_subscriber::registry::LookupSpan;
 use naomi_inference::{ChatCompletionRequest, ChatCompletionResponse, InferenceError, Planner};
 use naomi_trace::{AmygdalaSignal, NeuromodSnapshot, Observation, Plan, Sensitivity};
 
-use crate::executor::{Tool, ToolError, ToolKind, UserMessageTool};
 use crate::lifecycle::{LifecycleHandle, LifecycleSignal};
 use crate::sensor::{Sensor, SensorError};
 
@@ -293,68 +293,6 @@ impl Sensor for TuiSensor {
                 Ok(None)
             }
         }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// User-message tool wrapper
-// ---------------------------------------------------------------------------
-
-/// Drop-in replacement for `UserMessageTool` that also sends the message
-/// into the TUI's chat channel. Tool name is unchanged so the parser /
-/// registry are oblivious.
-pub struct BusUserMessageTool {
-    inner: UserMessageTool,
-    chat_tx: UnboundedSender<String>,
-}
-
-impl BusUserMessageTool {
-    pub fn new(bus: Arc<TuiBus>) -> Self {
-        Self {
-            inner: UserMessageTool::new(),
-            chat_tx: bus.chat_tx.clone(),
-        }
-    }
-
-    /// Exposed for tests so callers can assert on the inner tool's
-    /// `last_message` slot without going through the registry.
-    pub fn last_message(&self) -> Arc<Mutex<Option<String>>> {
-        self.inner.last_message.clone()
-    }
-}
-
-#[async_trait]
-impl Tool for BusUserMessageTool {
-    fn name(&self) -> &str {
-        "user_message"
-    }
-    fn description(&self) -> &str {
-        self.inner.description()
-    }
-    fn kind(&self) -> ToolKind {
-        self.inner.kind()
-    }
-    fn args_schema(&self) -> Value {
-        self.inner.args_schema()
-    }
-    async fn execute(&self, args: Value) -> Result<Value, ToolError> {
-        // Push to the chat pane first so the user sees the line even if
-        // the inner execute path fails downstream.
-        if let Some(text) = args.get("text").and_then(|v| v.as_str()) {
-            // Best-effort: ignore send errors (TUI may have shut down).
-            let _ = self.chat_tx.send(format!("naomi: {text}"));
-            // Also store on the inner tool's slot so `last_message` works.
-            *self.inner.last_message.lock().await = Some(text.to_string());
-            return Ok(json!({ "delivered": true }));
-        }
-        // Fall through to the inner tool for the missing-field error path.
-        // Note: the inner tool would also `println!` to stdout, which would
-        // corrupt the TUI. We only reach this branch when args are
-        // malformed; the InvalidArgs error happens before any printing.
-        Err(ToolError::InvalidArgs {
-            tool: "user_message".into(),
-            message: "missing string field 'text'".into(),
-        })
     }
 }
 
@@ -1022,10 +960,6 @@ fn summarize_tool_call(tool: &str, args: &Value, output: &Value) -> String {
             let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
             let count = output.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
             format!("\"{q}\" → {count} hits", q = snippet(query))
-        }
-        "user_message" => {
-            let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
-            format!("to user: \"{}\"", snippet(text))
         }
         "take_nap" | "start_sleep" => {
             let reason = output
@@ -1814,38 +1748,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn bus_user_message_tool_pushes_to_chat_and_stores_last_message() {
-        let bus = TuiBus::new();
-        let tool = BusUserMessageTool::new(bus.clone());
-        let last = tool.last_message();
-
-        let result = tool
-            .execute(json!({ "text": "hello world" }))
-            .await
-            .expect("execute ok");
-        assert_eq!(result, json!({ "delivered": true }));
-
-        // last_message slot stores the text.
-        assert_eq!(last.lock().await.clone(), Some("hello world".to_string()));
-
-        // Chat channel received the prefixed line.
-        let mut chat_rx = bus.take_chat_rx().await.expect("chat rx");
-        let line = chat_rx.try_recv().expect("chat line present");
-        assert_eq!(line, "naomi: hello world");
-    }
-
-    #[tokio::test]
-    async fn bus_user_message_tool_rejects_missing_text() {
-        let bus = TuiBus::new();
-        let tool = BusUserMessageTool::new(bus.clone());
-        let err = tool.execute(json!({})).await.unwrap_err();
-        match err {
-            ToolError::InvalidArgs { tool, .. } => assert_eq!(tool, "user_message"),
-            other => panic!("expected InvalidArgs, got {other:?}"),
-        }
-    }
-
     struct FixedPlanner {
         text: String,
     }
@@ -2164,10 +2066,10 @@ mod tests {
             plan_id: PlanId::new(),
             steps: vec![Step {
                 action: Action {
-                    tool_name: "user_message".into(),
-                    args: json!({ "text": "hi" }),
+                    tool_name: "deep_recall".into(),
+                    args: json!({ "query": "hi" }),
                 },
-                reason: "greet user".into(),
+                reason: "look up greeting context".into(),
             }],
             parent: None,
         };
@@ -2175,8 +2077,8 @@ mod tests {
         assert!(snap.active);
         assert_eq!(snap.cursor, 0);
         assert_eq!(snap.steps.len(), 1);
-        assert!(snap.steps[0].0.starts_with("user_message("));
-        assert_eq!(snap.steps[0].1, "greet user");
+        assert!(snap.steps[0].0.starts_with("deep_recall("));
+        assert_eq!(snap.steps[0].1, "look up greeting context");
     }
 
     #[test]

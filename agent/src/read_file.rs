@@ -29,7 +29,8 @@ impl Tool for ReadFileTool {
          bytes, default 0), max_bytes (int, default 65536, capped at \
          1048576). Returns content, size_bytes, bytes_read, offset, \
          truncated. If a call fails with a permission error, do not \
-         retry blindly; use user_message to ask the user what to do."
+         retry blindly; say so to the user (free text, outside any \
+         tool call) and wait."
     }
     fn kind(&self) -> ToolKind {
         ToolKind::External

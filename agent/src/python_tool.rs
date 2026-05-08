@@ -220,8 +220,8 @@ impl Tool for PythonTool {
          the paths if the tail isn't enough; for output that should \
          outlive nap, write to scratch/ from inside the script. Use \
          kill_job to cancel a runaway. If a call fails with a \
-         permission or access error, do not retry blindly — use \
-         user_message to ask what to do next."
+         permission or access error, do not retry blindly — say so \
+         to the user (free text, outside any tool call) and wait."
     }
     fn kind(&self) -> ToolKind {
         // The python tool is the one async tool. Dispatch goes through

@@ -24,12 +24,11 @@ use naomi_inference::{AmygdalaTrunk, Embedder, NaomiId, Planner};
 use naomi_orchestrator::cfg::NaomiCfg;
 use naomi_orchestrator::dev_stubs::{StubAmygdala, StubEmbedder, StubPlanner};
 use naomi_orchestrator::{
-    BusUserMessageTool, ClockSensor, Config, DeepRecallTool, InMemoryHippocampus, JobRegistry,
-    KillJobTool, LifecycleHandle, LifecycleSignal, NeuromodBus, ProcessStatusSensor, Prompts,
-    PumpCtx, PythonRemoteTool, RemoteTool, Sensor, StartSleepTool, StdinChat, TakeNapTool,
+    ClockSensor, Config, DeepRecallTool, InMemoryHippocampus, JobRegistry, KillJobTool,
+    LifecycleHandle, LifecycleSignal, NeuromodBus, ProcessStatusSensor, Prompts, PumpCtx,
+    PythonRemoteTool, RemoteTool, Sensor, SpeechSink, StartSleepTool, StdinChat, TakeNapTool,
     TappedPlanner, Tool, ToolRegistry, ToolResultSensor, TuiBus, TuiSensor, Tunables,
-    UserMessageTool, WorkerHandle, WorkingMemory, run_pump, run_tui, run_worker,
-    tui_layer,
+    WorkerHandle, WorkingMemory, run_pump, run_tui, run_worker, tui_layer,
 };
 use naomi_trace::{TraceWriter, event::Clock};
 
@@ -276,7 +275,6 @@ async fn main() -> Result<()> {
     let clock = Clock::new();
     let mut bus = NeuromodBus::default();
     let mut wm = WorkingMemory::default();
-    wm.recent_trace_cap = tunables.recent_trace_cap;
     let mut hippo = InMemoryHippocampus::new(embedder_dim)
         .with_salience_weight(tunables.retrieval_salience_weight);
 
@@ -304,8 +302,8 @@ async fn main() -> Result<()> {
     };
 
     // 7. Lifecycle handle + tool registry. Organ tools (lifecycle,
-    //    deep_recall, user_message) live in core. World tools (filesystem
-    //    + subprocess) live in the worker process under a separate UID;
+    //    deep_recall) live in core. World tools (filesystem + subprocess)
+    //    live in the worker process under a separate UID;
     //    we ask it to enumerate them and register a `RemoteTool` shim per
     //    name. Worker spawn is awaited here because the planner's first
     //    prompt depends on the registry being populated.
@@ -338,12 +336,6 @@ async fn main() -> Result<()> {
     let (jobs, job_completions) = JobRegistry::new();
 
     let mut tools = ToolRegistry::new();
-    let user_message_tool: Arc<dyn Tool> = match &tui_bus {
-        Some(bus) => Arc::new(BusUserMessageTool::new(bus.clone())),
-        None if cli.ipc => Arc::new(UserMessageTool::silent()),
-        None => Arc::new(UserMessageTool::new()),
-    };
-    tools.register(user_message_tool);
     tools.register(Arc::new(TakeNapTool::new(lifecycle.clone())));
     tools.register(Arc::new(StartSleepTool::new(lifecycle.clone())));
     tools.register(Arc::new(DeepRecallTool));
@@ -499,6 +491,11 @@ async fn main() -> Result<()> {
     );
 
     // 10. Pump + Ctrl+C race.
+    let speech_sink = match (&tui_bus, cli.ipc) {
+        (Some(bus), _) => SpeechSink::Bus(bus.chat_tx.clone()),
+        (None, true) => SpeechSink::Silent,
+        (None, false) => SpeechSink::Stdout,
+    };
     let mut pump_ctx = PumpCtx {
         config: &config,
         clock: &clock,
@@ -518,6 +515,7 @@ async fn main() -> Result<()> {
         lifecycle: lifecycle.clone(),
         last_sleep: last_sleep.clone(),
         tui_bus: tui_bus.clone(),
+        speech_sink,
         supervisor: supervisor.as_mut(),
     };
 

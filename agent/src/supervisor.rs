@@ -363,7 +363,6 @@ impl ChildHandle {
         // doesn't happen on a panic-aborted parent.
         #[cfg(target_os = "linux")]
         {
-            use std::os::unix::process::CommandExt;
             // SAFETY: `prctl` is async-signal-safe and touches only the
             // calling process — no Rust invariants involved. The
             // closure runs in the child between fork and exec.
@@ -483,13 +482,12 @@ impl ChildHandle {
     }
 }
 
-/// `libc::kill` via a thin extern. Avoids pulling in the libc crate
-/// just for this one call.
+// `libc::kill` via a thin extern. Avoids pulling in the libc crate
+// just for this one call. `prctl` is Linux-only and is called with
+// `PR_SET_PDEATHSIG` to wire up parent-death cleanup; the other args
+// are required positional and ignored by that op.
 unsafe extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
-    /// Linux `prctl(option, arg2, arg3, arg4, arg5)`. We only call it
-    /// with `PR_SET_PDEATHSIG` to wire up parent-death cleanup; the
-    /// other args are required positional and ignored by that op.
     #[cfg(target_os = "linux")]
     fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32;
 }
@@ -581,8 +579,11 @@ impl Supervisor {
 
     /// Stop the planner and the embedder so the training phase can claim
     /// their VRAM. Amygdala stays up — it's small enough to coexist with
-    /// the trainer. Embedder isn't called during training so taking it
-    /// down is free.
+    /// the amygdala_heads trainer (which POSTs to it). For the
+    /// planner_dpo trainer (Unsloth NF4 QLoRA on Qwen3-14B), the
+    /// amygdala must additionally be paused via `pause_amygdala` because
+    /// the QLoRA fine-tune saturates the 16 GB 4090 with the amygdala's
+    /// 2 GB resident state still in VRAM.
     pub async fn pause_for_training(&mut self) -> Result<(), SupervisorError> {
         if let Some(p) = self.planner.as_mut() {
             p.stop().await?;
@@ -601,6 +602,28 @@ impl Supervisor {
         }
         if let Some(e) = self.embedder.as_mut() {
             e.start().await?;
+        }
+        Ok(())
+    }
+
+    /// Stop the amygdala child for the duration of a planner-side
+    /// training subprocess. Required for `planner_dpo` (Unsloth NF4 QLoRA
+    /// on Qwen3-14B), which fully saturates the 16 GB 4090. amygdala
+    /// state is persisted to `~/.naomi/amygdala/checkpoints/trunk_state.pt`
+    /// independently, so a stop/start round-trip is non-destructive.
+    /// No-op when the supervisor isn't managing the amygdala.
+    pub async fn pause_amygdala(&mut self) -> Result<(), SupervisorError> {
+        if let Some(a) = self.amygdala.as_mut() {
+            a.stop().await?;
+        }
+        Ok(())
+    }
+
+    /// Bring the amygdala back after a `pause_amygdala` round-trip.
+    /// Returns once the service is serving traffic again.
+    pub async fn resume_amygdala(&mut self) -> Result<(), SupervisorError> {
+        if let Some(a) = self.amygdala.as_mut() {
+            a.start().await?;
         }
         Ok(())
     }

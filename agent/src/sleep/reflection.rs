@@ -42,6 +42,10 @@ pub enum ReflectionError {
 #[derive(Debug, Default)]
 pub struct ReflectionStats {
     pub batches: usize,
+    /// Batches that errored mid-flight (inference timeout, malformed
+    /// model JSON, etc.) and were skipped. Sleep continues with whatever
+    /// labels the surviving batches produced.
+    pub failed_batches: usize,
     pub outcome_labels: usize,
     pub preferences: usize,
     /// Subset of `outcome_labels` that cleared the training-eligibility
@@ -146,8 +150,25 @@ where
             // "batch i/N starting" while the judge call is in flight,
             // not just after it completes.
             self.emit_batch_progress(i as u32 + 1, total).await;
-            self.run_batch(&batch, &mut stats).await?;
-            stats.batches += 1;
+            // Per-batch resilience: a transient backend or parse failure on
+            // one batch must not throw away the labels we've already
+            // committed from earlier batches. We log the failure, count it,
+            // and continue. Trace-write failures still bubble up because
+            // they indicate a system-level problem (disk full, db gone)
+            // that won't fix itself by skipping a batch.
+            match self.run_batch(&batch, &mut stats).await {
+                Ok(()) => stats.batches += 1,
+                Err(ReflectionError::Trace(e)) => return Err(ReflectionError::Trace(e)),
+                Err(e) => {
+                    warn!(
+                        batch_index = i + 1,
+                        total = total,
+                        error = %e,
+                        "reflection batch failed; skipping and continuing",
+                    );
+                    stats.failed_batches += 1;
+                }
+            }
         }
         Ok(stats)
     }
@@ -186,10 +207,11 @@ where
                 "reflection batch over budget at truncation floor; sending anyway",
             );
         }
-        // We instruct the judge to emit JSON in the prompt body and parse
-        // it ourselves; not all backends (e.g. llama.cpp's OpenAI-compat
-        // server) accept the `json_schema` response_format. The schema
-        // function is kept for future backends that do.
+        // We pass the JSON schema so backends that support grammar-enforced
+        // output (llama.cpp/llama-cpp-python via `response_format: json_schema`,
+        // vLLM via `guided_json`) cannot emit unbalanced braces or stop
+        // mid-object. We still parse the prose form as a fallback for backends
+        // that ignore the schema and return free-form text.
         // `/no_think` is a Qwen3 chat-template directive that disables
         // the `<think>...</think>` reasoning block. Reflection produces a
         // structured JSON object; the chain-of-thought overhead burns
@@ -200,7 +222,7 @@ where
             adapter_id: None,
             system: build_system_prompt(self.personality),
             messages: vec![ChatMessage::user(format!("{prompt}\n\n/no_think"))],
-            response_schema: None,
+            response_schema: Some(response_schema()),
             tools: Vec::new(),
             sampling: SamplingConfig {
                 temperature: 0.2,
@@ -592,25 +614,17 @@ empty arrays are acceptable for label kinds where hindsight has nothing to add. 
 Output a single JSON object and NOTHING ELSE — no prose, no commentary, no `<think>` blocks. \
 Begin your reply with `{`.";
 
-/// Build the reflection system prompt. Reflection role goes FIRST so the
-/// model doesn't pivot back into wake-task mode; personality is appended
-/// as a coloring note for the *labels*, not as the active role.
-fn build_system_prompt(personality: &str) -> String {
-    let trimmed = personality.trim();
-    if trimmed.is_empty() {
-        return REFLECTION_SYSTEM.to_string();
-    }
-    format!(
-        "{REFLECTION_SYSTEM}\n\n## Voice for label rationales\nThe Naomi being reviewed has \
-this disposition; let it color rationale phrasing only — it does not change your role:\n{trimmed}"
-    )
+/// Build the reflection system prompt. Reflection output is metadata-only
+/// (no rationales, no summary), so personality has no surface to color and
+/// is intentionally not appended.
+fn build_system_prompt(_personality: &str) -> String {
+    REFLECTION_SYSTEM.to_string()
 }
 
 fn response_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "object",
         "properties": {
-            "summary": {"type": "string"},
             "outcome_labels": {
                 "type": "array",
                 "items": {
@@ -618,8 +632,7 @@ fn response_schema() -> serde_json::Value {
                     "properties": {
                         "target_event_id": {"type": "string"},
                         "label_kind": {"type": "string"},
-                        "value": {"type": "number"},
-                        "rationale": {"type": "string"}
+                        "value": {"type": "number"}
                     },
                     "required": ["target_event_id", "label_kind", "value"]
                 }
@@ -630,8 +643,7 @@ fn response_schema() -> serde_json::Value {
                     "type": "object",
                     "properties": {
                         "chosen_event_id": {"type": "string"},
-                        "rejected_event_id": {"type": "string"},
-                        "rationale": {"type": "string"}
+                        "rejected_event_id": {"type": "string"}
                     },
                     "required": ["chosen_event_id", "rejected_event_id"]
                 }
@@ -675,19 +687,23 @@ fn render_prompt(batch: &Batch, view: PromptView) -> String {
         reflecting on), CONTEXT episodes (nearby cycles for situational \
         context), and HINDSIGHT chains (downstream cycles per primary, \
         showing what actually happened next).\n\n");
-    s.push_str("## Output format\n\n```json\n{\n  \"summary\": string,\n  \
+    s.push_str("## Output format\n\nMETADATA ONLY. Do NOT restate, summarize, or quote the trace — \
+        it is already in the prompt above. Emit one compact JSON object:\n\n```json\n{\n  \
         \"outcome_labels\": [\n    {\"target_event_id\": uuid, \
         \"label_kind\": one of \\\"goal_progress\\\"|\\\"valence\\\"|\\\"arousal\\\"|\\\"novelty\\\"|\\\"interrupt_should_have_been\\\", \
-        \"value\": number, \"rationale\": string}\n  ],\n  \"preferences\": [\n    \
-        {\"chosen_event_id\": uuid, \"rejected_event_id\": uuid, \"rationale\": string}\n  ]\n}\n```\n\n");
+        \"value\": number}\n  ],\n  \"preferences\": [\n    \
+        {\"chosen_event_id\": uuid, \"rejected_event_id\": uuid}\n  ]\n}\n```\n\n\
+        No `summary` field. No `rationale` field. The judgment is the (target_event_id, \
+        label_kind, value) triple — the rationale lives in the trace evidence itself, \
+        not in your reply.\n\n");
     s.push_str("`target_event_id` MUST be a uuid that appears in the listings \
         below. Target types are strict — mismatched labels are discarded by the system:\n");
     s.push_str("- `goal_progress` MUST target an `ExecutorResult` event. Range [-1, 1]: did the step advance the cycle's `goals` and the `reason` recorded on the call. If `goals` is empty, leave near zero unless the outcome was clearly good or bad on its own terms.\n");
     s.push_str("- `valence`, `arousal`, `novelty`, `interrupt_should_have_been` MUST target an `AmygdalaReadout` event — these train the amygdala's predictive heads.\n");
-    s.push_str("- `valence` ∈ [-1, 1]: aversion-learning is load-bearing. If downstream cycles show this cycle went wrong (failed step, harm, regret, wasted effort), label readouts on inputs that pattern-match the failure with NEGATIVE valence — even if the input felt neutral at the time. Symmetrically POSITIVE for inputs preceding good outcomes. If genuinely neutral, leave near zero. Negative valence MUST cite a specific downstream `event_id` (failure, harm, wasted effort, regret) in the rationale as evidence; vague phrasing like \"system was uncertain\" or \"ongoing struggle\" is not evidence — drop the label rather than emit unsupported negativity.\n");
+    s.push_str("- `valence` ∈ [-1, 1]: aversion-learning is load-bearing. If downstream cycles show this cycle went wrong (failed step, harm, regret, wasted effort), label readouts on inputs that pattern-match the failure with NEGATIVE valence — even if the input felt neutral at the time. Symmetrically POSITIVE for inputs preceding good outcomes. If genuinely neutral, leave near zero. Only emit negative valence when a specific downstream event in the trace evidences the harm; if you cannot point to a concrete failure/regret event, drop the label rather than emit unsupported negativity.\n");
     s.push_str("- `arousal`, `novelty`, `interrupt_should_have_been`: only emit when hindsight reveals the wake-time readout was meaningfully off. Do NOT label every readout for completeness — empty arrays are fine.\n");
     s.push_str("- Sparsity: when many sequential plans/calls fail for the same root cause, label only the FIRST representative event in the chain. One root cause = one label. Don't stamp -1.0 on every PlanCommit and ExecutorCall in a stuck loop.\n");
-    s.push_str("- Environmental obstacles: if a step failed because of an external constraint (permission denied, missing file, tool unavailable, network error) and the plan was reasonable given what Naomi knew at the time, leave `goal_progress` near 0 and note the obstacle in the rationale. Reserve -1.0 for plans that were poor on their own terms.\n\n");
+    s.push_str("- Environmental obstacles: if a step failed because of an external constraint (permission denied, missing file, tool unavailable, network error) and the plan was reasonable given what Naomi knew at the time, leave `goal_progress` near 0. Reserve -1.0 for plans that were poor on their own terms.\n\n");
 
     for (i, primary) in batch.primaries.iter().enumerate() {
         s.push_str(&format!("## PRIMARY {i}\n"));

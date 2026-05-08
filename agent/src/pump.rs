@@ -33,7 +33,7 @@ use tracing::{info, warn};
 use crate::sleep;
 
 use crate::config::{Config, OrchestratorError};
-use crate::cycle::{CycleCtx, run_cycle};
+use crate::cycle::{CycleCtx, SpeechSink, run_cycle};
 use crate::executor::ToolRegistry;
 use crate::hippocampus::Hippocampus;
 use crate::job_registry::JobRegistry;
@@ -41,7 +41,7 @@ use crate::lifecycle::{LifecycleHandle, LifecycleSignal};
 use crate::neuromod::NeuromodBus;
 use crate::sensor::Sensor;
 use crate::tui::TuiBus;
-use crate::working_memory::{Message, Role, WorkingMemory};
+use crate::working_memory::WorkingMemory;
 
 pub struct PumpCtx<'a, P: ?Sized, E: ?Sized, A: ?Sized, H> {
     pub config: &'a Config,
@@ -67,6 +67,9 @@ pub struct PumpCtx<'a, P: ?Sized, E: ?Sized, A: ?Sized, H> {
     pub last_sleep: Arc<TokioMutex<Option<Instant>>>,
     /// Optional sink for TUI debug-pane events. `None` outside `--tui`.
     pub tui_bus: Option<Arc<TuiBus>>,
+    /// Where to deliver Naomi's free-text speech (anything outside
+    /// `<think>` and `<tool_call>` blocks in the planner emission).
+    pub speech_sink: SpeechSink,
     /// Optional supervisor for the planner / amygdala child processes.
     /// `Some(...)` enables VRAM-management behavior at sleep
     /// (planner paused before training, resumed after).
@@ -119,6 +122,7 @@ where
             thread_id: ctx.thread_id,
             adapter_id: ctx.adapter_id.clone(),
             tui_bus: ctx.tui_bus.clone(),
+            speech_sink: ctx.speech_sink.clone(),
         };
         run_cycle(&mut cycle_ctx, observations).await?;
 
@@ -169,6 +173,14 @@ where
     Ok(id)
 }
 
+/// Nap is the hippocampus consolidation pass: a labeling sweep over
+/// the just-completed thread's recently-written episodes (back-fill
+/// summaries, tags, entities, relations, alias dedup). Working memory
+/// is *not* cleared — it self-manages via salience-tiered shed-to-fit
+/// at every planner emission, so there's no static-cap WM that needs
+/// a periodic wipe + summary-reseed for continuity. Sleep is where
+/// training and reflection happen; nap is purely the structuring pass
+/// that makes recent episodes more retrievable.
 pub async fn run_nap<P, E, A, H>(
     ctx: &mut PumpCtx<'_, P, E, A, H>,
 ) -> Result<(), OrchestratorError>
@@ -190,89 +202,42 @@ where
     );
     let nap_start_id = start.event_id;
     ctx.trace.write(start).await?;
-    // Flip mode so the TUI's status header reflects "nap" while the
-    // summary call runs.
+    // Flip mode so the TUI's status header reflects "nap" while
+    // consolidation runs.
     let _ = announce_mode(ctx, cycle_id, Some(nap_start_id), Mode::Nap).await?;
 
-    // Ask the planner to summarize current WM into prose. This runs
-    // before we clear, so the planner sees the live state.
-    let system = ctx
-        .config
-        .prompts
-        .get_or(
-            "nap_summary",
-            "You are Naomi, taking a nap. Summarize your working memory below as one compact paragraph capturing what matters for resuming. Plain prose only.",
-        )
-        .to_string();
-    let user = ctx.wm.render_for_planner();
-    // `/no_think` suppresses Qwen3's `<think>...</think>` reasoning
-    // block; without it the block leaks into NapEnd.summary_text. Other
-    // model families ignore the token.
-    let req = ChatCompletionRequest {
-        naomi_id: ctx.config.naomi_id,
-        adapter_id: None,
-        system,
-        messages: vec![ChatMessage::user(format!("{user}\n\n/no_think"))],
-        response_schema: None,
-        tools: Vec::new(),
-        sampling: SamplingConfig::default(),
-    };
-    let summary_text = match ctx.planner.propose(req).await {
-        Ok(resp) => resp.text.trim().to_string(),
-        Err(err) => {
-            warn!(
-                error = %err,
-                "nap summarization failed; continuing with empty summary",
-            );
-            String::new()
-        }
-    };
-
-    let end = Event::new(
-        ctx.clock,
-        cycle_id,
-        None,
-        ctx.thread_id,
-        Payload::NapEnd(NapEnd {
-            summary_text: summary_text.clone(),
-        }),
-    );
-    ctx.trace.write(end).await?;
-    ctx.trace.fsync().await?;
-
-    // Write-time consolidation pass over the just-completed task's
-    // episodes. Best-effort: failure here drops to a warning and the
-    // nap proceeds with the bare reset.
+    // Hippo consolidation: labeling pass over recent episodes.
+    // Best-effort — failure drops to a warning and nap completes.
     if ctx.config.tunables.nap_consolidation_enabled {
         if let Err(err) = consolidate_recent_thread(ctx, cycle_id).await {
-            warn!(error = %err, "nap consolidation failed; continuing with bare reset");
+            warn!(error = %err, "nap consolidation failed; continuing");
         }
     }
 
-    ctx.wm.nap_clear();
-    ctx.bus.reset_to_baseline();
-
-    // Re-seed: drop a system-role turn into the freshly cleared
-    // conversation so the next cycle's planner sees continuity.
-    if !summary_text.is_empty() {
-        ctx.wm.push_turn(Message {
-            role: Role::System,
-            text: format!("(nap summary) {summary_text}"),
-        });
-    }
-
-    // GC python_jobs/. Nap is when ephemeral state resets — completed
-    // job log dirs go away. In-flight jobs (still tracked in the
-    // JobRegistry) survive. Best-effort: a file-system error here
-    // should not bail nap.
+    // GC python_jobs/. Completed job log dirs go away; in-flight jobs
+    // (still tracked in the JobRegistry) survive. Best-effort: a
+    // file-system error here should not bail nap.
     if let Err(e) = gc_python_jobs(&ctx.config.data_dir, ctx.jobs.as_ref()).await {
         warn!(error = %e, "nap: python_jobs gc skipped");
     }
 
     persist_checkpoint(ctx, cycle_id).await;
 
-    // Restore Wake mode so the next cycle's planner sees the right
-    // posture and the TUI status header flips back.
+    // `summary_text` stays in the trace schema for backwards compat
+    // but is intentionally empty — there's no summarize step anymore.
+    let end = Event::new(
+        ctx.clock,
+        cycle_id,
+        None,
+        ctx.thread_id,
+        Payload::NapEnd(NapEnd {
+            summary_text: String::new(),
+        }),
+    );
+    ctx.trace.write(end).await?;
+    ctx.trace.fsync().await?;
+
+    // Restore Wake mode.
     let _ = announce_mode(ctx, cycle_id, None, Mode::Wake).await?;
 
     Ok(())
@@ -722,7 +687,7 @@ mod tests {
     use crate::executor::ToolRegistry;
     use crate::hippocampus::InMemoryHippocampus;
     use crate::prompts::Prompts;
-    use crate::working_memory::Message;
+    use crate::working_memory::{Message, Role};
     use naomi_inference::{NaomiId, SessionId};
     use naomi_trace::TraceWriter;
     use std::path::PathBuf;
@@ -754,8 +719,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_nap_emits_summary_and_reseeds_wm() {
-        let dir = temp_dir("nap-summary");
+    async fn run_nap_emits_napend_and_preserves_wm() {
+        // Nap is the hippo consolidation pass; it must NOT clear WM
+        // or generate a summary. Pre-existing conversation turns
+        // survive the nap.
+        let dir = temp_dir("nap-preserves-wm");
         std::fs::create_dir_all(&dir).unwrap();
         let trace = TraceWriter::open(&dir, 32).await.unwrap();
         let clock = Clock::new();
@@ -777,7 +745,6 @@ mod tests {
         let embedder = StubEmbedder::default();
         let amygdala = StubAmygdala::new();
         let mut wm = WorkingMemory::default();
-        // Pre-populate WM with two conversation turns so render is non-empty.
         wm.push_turn(Message {
             role: Role::User,
             text: "I'm trying to figure out why the build broke.".into(),
@@ -811,13 +778,15 @@ mod tests {
             lifecycle: LifecycleHandle::new(),
             last_sleep: Arc::new(TokioMutex::new(None)),
             tui_bus: None,
+            speech_sink: SpeechSink::default(),
             supervisor: None,
         };
 
         run_nap(&mut ctx).await.expect("nap completes");
         trace.shutdown().await.unwrap();
 
-        // Trace should contain a NapEnd with non-empty summary_text.
+        // NapEnd is emitted with empty summary_text (field retained
+        // for trace schema compat).
         let events = read_jsonl(&dir);
         let nap_end = events
             .iter()
@@ -828,15 +797,12 @@ mod tests {
             .and_then(|d| d.get("summary_text"))
             .and_then(|v| v.as_str())
             .unwrap();
-        assert!(!summary.is_empty(), "summary should be non-empty");
+        assert!(summary.is_empty(), "summary_text should be empty: {summary:?}");
 
-        // Post-nap WM should have been cleared and re-seeded with one
-        // System-role turn whose text begins with the nap-summary prefix.
-        assert_eq!(wm.conversation.turns.len(), 1);
-        let turn = wm.conversation.turns.front().unwrap();
-        assert_eq!(turn.role, Role::System);
-        assert!(turn.text.starts_with("(nap summary) "));
-        assert!(turn.text.contains(summary));
+        // WM survives the nap: both pre-nap turns are still present.
+        assert_eq!(wm.conversation.turns.len(), 2);
+        assert!(wm.conversation.turns[0].text.contains("build broke"));
+        assert!(wm.conversation.turns[1].text.contains("cargo log"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

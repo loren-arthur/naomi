@@ -8,7 +8,6 @@ use naomi_trace::{Mode, NeuromodSnapshot};
 pub struct NeuromodBus {
     pub arousal: f32,
     pub mode: Mode,
-    pub context_pressure: f32,
 }
 
 impl Default for NeuromodBus {
@@ -16,17 +15,20 @@ impl Default for NeuromodBus {
         Self {
             arousal: 0.0,
             mode: Mode::Wake,
-            context_pressure: 0.0,
         }
     }
 }
 
 impl NeuromodBus {
     pub fn snapshot(&self) -> NeuromodSnapshot {
+        // `context_pressure` stays in the trace schema for backwards
+        // compat with old traces, but is no longer driven from WM size.
+        // Context management is mechanical (shed-to-fit at request
+        // build time) and does not surface to the planner.
         NeuromodSnapshot {
             arousal: self.arousal,
             mode: self.mode,
-            context_pressure: self.context_pressure,
+            context_pressure: 0.0,
         }
     }
 

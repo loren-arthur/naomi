@@ -127,13 +127,26 @@ struct ChatMessageBody<'a> {
 }
 
 #[derive(Serialize)]
-struct ResponseFormat<'a> {
-    #[serde(rename = "type")]
-    fmt_type: &'static str,
-    json_schema: JsonSchemaWrapper<'a>,
+#[serde(untagged)]
+enum ResponseFormat<'a> {
+    /// `{"type": "json_object"}` — minimal JSON-mode enforcement supported
+    /// by llama-cpp-python's OpenAI-compat server. Forces grammar-valid
+    /// JSON output without a per-field schema.
+    JsonObject { #[serde(rename = "type")] fmt_type: &'static str },
+    /// `{"type": "json_schema", "json_schema": {...}}` — strict schema
+    /// enforcement supported by OpenAI and vLLM (`guided_json`). llama.cpp
+    /// rejects this; callers via llama-cpp-python should not reach this
+    /// branch (translation in `build_chat_body` falls back to JsonObject).
+    #[allow(dead_code)]
+    JsonSchema {
+        #[serde(rename = "type")]
+        fmt_type: &'static str,
+        json_schema: JsonSchemaWrapper<'a>,
+    },
 }
 
 #[derive(Serialize)]
+#[allow(dead_code)]
 struct JsonSchemaWrapper<'a> {
     name: &'static str,
     schema: &'a Value,
@@ -205,14 +218,16 @@ fn build_chat_body<'a>(
         });
     }
 
-    let response_format = req.response_schema.as_ref().map(|schema| ResponseFormat {
-        fmt_type: "json_schema",
-        json_schema: JsonSchemaWrapper {
-            name: "naomi_structured_output",
-            schema,
-            strict: true,
-        },
-    });
+    // llama-cpp-python only accepts `text` or `json_object` for
+    // `response_format.type`. We translate any `response_schema` request
+    // into `json_object` mode — the model gets grammar-enforced JSON
+    // output (preventing mid-object truncation) but the per-field schema
+    // is informational only at this backend. Callers should still
+    // validate the parsed JSON against the requested shape.
+    let response_format = req
+        .response_schema
+        .as_ref()
+        .map(|_| ResponseFormat::JsonObject { fmt_type: "json_object" });
 
     ChatRequestBody {
         model,
@@ -586,12 +601,11 @@ mod tests {
     #[test]
     fn chat_body_emits_response_format_when_schema_set() {
         let schema = serde_json::json!({"type": "object", "properties": {}});
-        let req = req_with(None, Some(schema.clone()));
+        let req = req_with(None, Some(schema));
         let body = build_chat_body(&req, "qwen3-14b-base");
         let json = serde_json::to_value(body).unwrap();
-        assert_eq!(json["response_format"]["type"], "json_schema");
-        assert_eq!(json["response_format"]["json_schema"]["schema"], schema);
-        assert_eq!(json["response_format"]["json_schema"]["strict"], true);
+        assert_eq!(json["response_format"]["type"], "json_object");
+        assert!(json["response_format"].get("json_schema").is_none());
     }
 
     #[test]

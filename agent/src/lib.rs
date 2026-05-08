@@ -44,12 +44,11 @@ pub mod write_file;
 
 pub use bash::BashTool;
 pub use config::{Config, OrchestratorError, Tunables};
-pub use cycle::{CycleCtx, run_cycle};
+pub use cycle::{CycleCtx, SpeechSink, run_cycle};
 pub use deep_recall::DeepRecallTool;
 pub use edit_file::EditFileTool;
 pub use executor::{
-    KillJobTool, Tool, ToolError, ToolKind, ToolRegistry, UserMessageTool, extract_reason,
-    tool_def_for,
+    KillJobTool, Tool, ToolError, ToolKind, ToolRegistry, extract_reason, tool_def_for,
 };
 pub use hippocampus::{Hippocampus, HippoEpisode, HippoHit, InMemoryHippocampus};
 pub use ipc::IpcSensor;
@@ -68,8 +67,8 @@ pub use sensor::{
     ClockSensor, ProcessStatusSensor, Sensor, SensorError, StdinChat, ToolResultSensor,
 };
 pub use tui::{
-    AmygdalaEntry, BusUserMessageTool, ExecutorEntry, PlanSnapshot, TappedPlanner, TuiBus,
-    TuiSensor, run_tui, tui_layer,
+    AmygdalaEntry, ExecutorEntry, PlanSnapshot, TappedPlanner, TuiBus, TuiSensor, run_tui,
+    tui_layer,
 };
 pub use worker::{
     PythonRemoteTool, RemoteTool, RemoteToolDescriptor, WorkerHandle, default_worker_socket_path,

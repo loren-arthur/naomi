@@ -344,6 +344,7 @@ where
         ctx.thread_id,
         reflection_stats,
         &t_cfg,
+        ctx.supervisor.as_deref_mut(),
     )
     .await;
 

@@ -18,10 +18,8 @@ const DEFAULT_PERSONALITY: &str = include_str!("../prompts/personality.txt");
 const DEFAULT_GOALS: &str = include_str!("../prompts/goals.txt");
 const DEFAULT_SYSTEM_CORE: &str = include_str!("../prompts/system_core.txt");
 const DEFAULT_NEUROMOD_GUIDANCE: &str = include_str!("../prompts/neuromod_guidance.txt");
-const DEFAULT_TOOL_USER_MESSAGE: &str = include_str!("../prompts/tool_user_message.txt");
 const DEFAULT_TOOL_TAKE_NAP: &str = include_str!("../prompts/tool_take_nap.txt");
 const DEFAULT_TOOL_START_SLEEP: &str = include_str!("../prompts/tool_start_sleep.txt");
-const DEFAULT_NAP_SUMMARY: &str = include_str!("../prompts/nap_summary.txt");
 
 /// Returns the compiled-in defaults as a key→content map. Keys mirror
 /// the filenames under `agent/prompts/` minus the `.txt` extension.
@@ -31,10 +29,8 @@ pub fn defaults() -> HashMap<String, String> {
     m.insert("goals".into(), DEFAULT_GOALS.into());
     m.insert("system_core".into(), DEFAULT_SYSTEM_CORE.into());
     m.insert("neuromod_guidance".into(), DEFAULT_NEUROMOD_GUIDANCE.into());
-    m.insert("tool_user_message".into(), DEFAULT_TOOL_USER_MESSAGE.into());
     m.insert("tool_take_nap".into(), DEFAULT_TOOL_TAKE_NAP.into());
     m.insert("tool_start_sleep".into(), DEFAULT_TOOL_START_SLEEP.into());
-    m.insert("nap_summary".into(), DEFAULT_NAP_SUMMARY.into());
     m
 }
 
@@ -115,10 +111,8 @@ mod tests {
         assert!(p.get("goals").is_some());
         assert!(p.get("system_core").is_some());
         assert!(p.get("neuromod_guidance").is_some());
-        assert!(p.get("tool_user_message").is_some());
         assert!(p.get("tool_take_nap").is_some());
         assert!(p.get("tool_start_sleep").is_some());
-        assert!(p.get("nap_summary").is_some());
     }
 
     #[test]

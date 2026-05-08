@@ -17,6 +17,7 @@ naomi-data-*/
 .DS_Store
 .idea/
 .vscode/
+.claude/
 
 # Stray pip artifacts
 =*

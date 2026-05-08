@@ -6,6 +6,8 @@
 
 use std::sync::Arc;
 
+use tokio::sync::mpsc::UnboundedSender;
+
 use naomi_inference::{
     AdapterId, AmygdalaTrunk, ChatCompletionRequest, ChatMessage, EmbedRequest,
     Embedder, Planner, ReadoutKind, SamplingConfig, SessionId, ToolDef,
@@ -26,7 +28,35 @@ use crate::job_registry::{JobRegistry, StepRef};
 use crate::neuromod::NeuromodBus;
 use crate::render::render_for_amygdala;
 use crate::tui::{AmygdalaEntry, ExecutorEntry, PlanSnapshot, TuiBus};
-use crate::working_memory::{PendingEpisode, TracedToolCall, WorkingMemory};
+use crate::working_memory::{Message, PendingEpisode, Role, TracedToolCall, WorkingMemory};
+
+/// Where to deliver Naomi's speech (free-text outside `<think>` and
+/// `<tool_call>` blocks). The cycle pushes a `Role::Naomi` turn into
+/// `wm.conversation` regardless; this controls the *user-visible* surface.
+#[derive(Clone, Default)]
+pub enum SpeechSink {
+    /// Stdin/stdout chat: print `naomi: <text>` to stdout so the user
+    /// sees the line on their terminal.
+    Stdout,
+    /// IPC daemon mode: TUI clients render speech from the trace event
+    /// stream, so the cycle has nothing to do here.
+    #[default]
+    Silent,
+    /// `--tui` mode: forward into the chat-pane channel.
+    Bus(UnboundedSender<String>),
+}
+
+impl SpeechSink {
+    fn deliver(&self, text: &str) {
+        match self {
+            Self::Stdout => println!("\nnaomi: {text}\n"),
+            Self::Silent => {}
+            Self::Bus(tx) => {
+                let _ = tx.send(format!("naomi: {text}"));
+            }
+        }
+    }
+}
 
 pub struct CycleCtx<'a, P: ?Sized, E: ?Sized, A: ?Sized, H> {
     pub config: &'a Config,
@@ -50,6 +80,9 @@ pub struct CycleCtx<'a, P: ?Sized, E: ?Sized, A: ?Sized, H> {
     /// All taps below short-circuit when this is `None`, so the non-TUI
     /// path costs one branch per tap point and nothing else.
     pub tui_bus: Option<Arc<TuiBus>>,
+    /// Where to deliver Naomi's free-text speech. `Silent` is the safe
+    /// default for IPC daemon mode (clients render from the trace).
+    pub speech_sink: SpeechSink,
 }
 
 /// One cycle integrates the *whole* sensor bundle that the pump collected
@@ -98,14 +131,11 @@ where
         .map(|e| e.event_id)
         .expect("non-empty bundle guaranteed above");
 
-    // 2. Update context_pressure from current WM size, then snapshot.
-    //    Rough char-to-token ratio of 4. Clamped to [0, 1].
-    {
-        let chars = ctx.wm.render_for_planner().len() as f32;
-        let approx_tokens = chars / 4.0;
-        let budget = ctx.config.tunables.context_token_budget.max(1) as f32;
-        ctx.bus.context_pressure = (approx_tokens / budget).clamp(0.0, 1.0);
-    }
+    // 2. Snapshot the neuromod bus. Context-size management is purely
+    //    mechanical (shed-to-fit at request build time, see
+    //    `engage_planner_loop`); it doesn't surface to the planner as
+    //    a "should I nap?" hint. Nap is for hippocampus consolidation
+    //    of episodes, not for working-memory pruning.
     let snap = ctx.bus.snapshot();
     if let Some(tui) = &ctx.tui_bus {
         tui.push_neuromod(snap.clone());
@@ -194,7 +224,7 @@ where
     let plan_exhausted = ctx.wm.plan_exhausted();
     let engage_planner = plan_exhausted || interrupt;
     if engage_planner {
-        match engage_planner_loop(ctx, cycle_id, primary_event_id, interrupt).await? {
+        match engage_planner_loop(ctx, cycle_id, primary_event_id, interrupt, &input_signal).await? {
             Some(proposal_id) => {
                 if let Some((step_idx, _)) = ctx.wm.next_step() {
                     execute_step(
@@ -574,6 +604,11 @@ where
             output_value,
             error_info,
         );
+        // Δ on the async result: outcome − candidate (the candidate
+        // signal that motivated the original dispatch is preserved on
+        // the PendingEpisode). Salience for eviction.
+        let tool_result_delta = sub_signal(&outcome_signal, &pending.candidate_signal);
+        ctx.wm.attach_latest_tool_result_delta(tool_result_delta);
     }
 
     let event = Event::new(
@@ -812,6 +847,7 @@ async fn engage_planner_loop<P, E, A, H>(
     cycle_id: CycleId,
     cycle_parent: EventId,
     triggered_by_interrupt: bool,
+    input_signal: &AmygdalaSignal,
 ) -> Result<Option<EventId>, OrchestratorError>
 where
     P: Planner + ?Sized,
@@ -823,6 +859,29 @@ where
     let mut prior_interrupt: Option<NeuromodSnapshot> = None;
 
     loop {
+        // Hard guard: shed the lowest-salience items from `recent_trace`
+        // until the rendered chat fits the input budget. The soft
+        // pressure signal still surfaces to the planner, but this loop
+        // makes sure a single huge tool result can't push us past the
+        // server's `n_ctx`. Char-budget = `hard_cap × 4` (chars/4 ≈ 1
+        // token rule of thumb). System prompt + tool defs are roughly
+        // constant per cycle; we account for them with a fixed reserve
+        // rather than re-measuring each iteration.
+        const SYSTEM_AND_TOOLS_RESERVE_CHARS: usize = 8000;
+        let hard_cap_chars = (ctx.config.tunables.context_token_hard_cap as usize)
+            .saturating_mul(4)
+            .saturating_sub(SYSTEM_AND_TOOLS_RESERVE_CHARS);
+        let shed = ctx.wm.shed_to_fit_chat(hard_cap_chars);
+        if shed > 0 {
+            tracing::warn!(
+                shed,
+                rendered_chars = ctx.wm.rendered_chat_chars(),
+                hard_cap_chars,
+                iteration,
+                "context guard: shed items from recent_trace to fit hard cap",
+            );
+        }
+
         // Build the planner request
         let req = build_planner_request(ctx, triggered_by_interrupt, iteration, prior_interrupt);
         // Backend errors (subprocess crash, 5xx, network) bubble up
@@ -841,15 +900,20 @@ where
         let (plan, parsed_calls) = match parse_native_tool_calls(&resp, ctx.tools) {
             ParsedEmission::Plan(plan, calls) => (plan, calls),
             ParsedEmission::Idle => {
-                // Preserve the model's reasoning in WM so it carries into
-                // the next cycle's prompt; no Episode write — nothing
-                // happened in the world. Strip any `<tool_call>` blocks
-                // for symmetry with the Plan path (Idle by definition has
-                // none, but a malformed-but-bracketed false positive
-                // could slip through; cheap to be defensive).
+                // Strip `<tool_call>` blocks for symmetry with the Plan
+                // path (Idle by definition has none, but a
+                // malformed-but-bracketed false positive could slip
+                // through; cheap to be defensive). The full emission —
+                // `<think>` blocks and all — still goes into the trace
+                // via `PlannerProposal.reasoning_text` for training and
+                // reflection. The WM ring stores the think-stripped
+                // version so prior cycles' chains-of-thought don't
+                // replay into every subsequent prompt.
                 let stripped_content = strip_tool_call_blocks(&resp.text);
+                let wm_content = strip_think_blocks(&stripped_content);
                 ctx.wm
-                    .push_assistant_turn(stripped_content.clone(), Vec::new());
+                    .push_assistant_turn(wm_content, Vec::new());
+                deliver_speech(ctx, &stripped_content);
                 // Emit a no-op PlannerProposal so the trace (and any
                 // observers — TUI thinking pane, sleep reflection)
                 // can see the model's reasoning for the silent cycle.
@@ -927,8 +991,17 @@ where
                 arguments: tc.function.arguments.clone(),
             })
             .collect();
-        ctx.wm
-            .push_assistant_turn(stripped_content, traced_calls);
+        deliver_speech(ctx, &stripped_content);
+        // Strip `<think>` from what the WM ring hands back to the
+        // planner on its next render: chain-of-thought is internal,
+        // single-cycle, and replaying N cycles of stale reasoning
+        // through every subsequent prompt is what was eating the
+        // input context budget. The full text — `<think>` blocks and
+        // all — still lands in the trace via the PlannerProposal
+        // emitted just below, which is what training and reflection
+        // read.
+        let wm_content = strip_think_blocks(&stripped_content);
+        ctx.wm.push_assistant_turn(wm_content, traced_calls);
 
         // Emit PlannerProposal
         let proposal_id = write_payload(
@@ -962,6 +1035,13 @@ where
         // Stash the candidate readout so each step's Episode can carry
         // it as `candidate_signal`. Cleared on plan replacement / nap.
         ctx.wm.last_candidate_signal = Some(signal.clone());
+        // Back-attach the Δ to the AssistantTurn we just pushed: how
+        // much did the planner's emission move the amygdala beyond the
+        // observation bundle that triggered it. Drives salience-tiered
+        // eviction in `recent_trace` — emissions that swung the model
+        // hold their slot longer than routine ones.
+        let assistant_delta = sub_signal(&signal, &input_signal);
+        ctx.wm.attach_latest_assistant_delta(assistant_delta);
 
         let strength = signal.interrupt_strength;
         let must_interrupt = strength > ctx.config.tunables.interrupt_threshold
@@ -1071,6 +1151,104 @@ fn parse_qwen_tool_calls_from_text(text: &str) -> Vec<naomi_inference::ToolCall>
 /// Unclosed `<tool_call>` (missing `</tool_call>`) is left intact so a
 /// truncated emission shows up in trace as obviously malformed rather than
 /// silently swallowed.
+/// Strip `<think>...</think>` blocks. Used to derive what the model said
+/// to the user from the raw assistant content: think blocks are internal
+/// reasoning, tool_call blocks are actions, everything else is speech.
+///
+/// Three shapes are handled, in this order:
+///
+/// 1. **Paired** `<think>X</think>` — drop the whole block.
+/// 2. **Orphan close** `X</think>Y` (no opening `<think>` before it) —
+///    Qwen3-Thinking's chat template prepends `<think>` automatically
+///    before generation, so the model's output frequently contains only
+///    the closing tag. Treat everything up to and including `</think>`
+///    as thinking.
+/// 3. **Orphan open** `<think>X` (no closing `</think>` after) —
+///    truncated mid-thought. Drop from `<think>` to end-of-string;
+///    surfacing partial thinking as user speech is worse than dropping
+///    a malformed turn entirely. The raw bytes are still in the trace
+///    via `PlannerProposal.reasoning_text`, so nothing is lost.
+pub fn strip_think_blocks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while cursor < text.len() {
+        let next_open = text[cursor..].find("<think>").map(|i| cursor + i);
+        let next_close = text[cursor..].find("</think>").map(|i| cursor + i);
+        match (next_open, next_close) {
+            // Orphan close before any open — everything from cursor up
+            // to and including `</think>` was thinking.
+            (Some(open), Some(close)) if close < open => {
+                cursor = close + "</think>".len();
+            }
+            // Paired: drop the open + body + close.
+            (Some(open), Some(close)) => {
+                out.push_str(&text[cursor..open]);
+                cursor = close + "</think>".len();
+            }
+            // Open with no matching close — truncated mid-thought.
+            (Some(open), None) => {
+                out.push_str(&text[cursor..open]);
+                cursor = text.len();
+            }
+            // Close with no preceding open — same as orphan-close above
+            // (the model started in thinking mode via chat template).
+            (None, Some(close)) => {
+                cursor = close + "</think>".len();
+            }
+            // Neither: emit the rest verbatim.
+            (None, None) => {
+                out.push_str(&text[cursor..]);
+                cursor = text.len();
+            }
+        }
+    }
+    let mut collapsed = String::with_capacity(out.len());
+    let mut blank_run = 0;
+    for line in out.lines() {
+        if line.trim().is_empty() {
+            blank_run += 1;
+            if blank_run <= 2 {
+                collapsed.push('\n');
+            }
+        } else {
+            blank_run = 0;
+            collapsed.push_str(line);
+            collapsed.push('\n');
+        }
+    }
+    collapsed.trim().to_string()
+}
+
+/// Pull what Naomi said *to the user* out of a raw assistant emission:
+/// strip `<tool_call>` and `<think>` blocks, return what's left. Empty
+/// when the model thought + acted with no narration. Non-empty content
+/// is treated as a speech act (Naomi turn pushed to conversation, routed
+/// to whatever surface is rendering chat).
+pub fn extract_user_facing_text(raw: &str) -> String {
+    strip_think_blocks(&strip_tool_call_blocks(raw))
+}
+
+/// If the planner's emission carries free-text outside `<think>` and
+/// `<tool_call>`, treat it as a speech act: push a `Role::Naomi` turn
+/// into the conversation ring (so the planner sees on its next cycle
+/// that it spoke) and forward the text to the user-facing speech sink.
+/// `stripped_content` is post-tool-call-strip but may still contain
+/// `<think>` blocks; this function strips those before deciding.
+fn deliver_speech<P: ?Sized, E: ?Sized, A: ?Sized, H>(
+    ctx: &mut CycleCtx<'_, P, E, A, H>,
+    stripped_content: &str,
+) {
+    let user_text = strip_think_blocks(stripped_content);
+    if user_text.is_empty() {
+        return;
+    }
+    ctx.wm.push_turn(Message {
+        role: Role::Naomi,
+        text: user_text.clone(),
+    });
+    ctx.speech_sink.deliver(&user_text);
+}
+
 fn strip_tool_call_blocks(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
@@ -1324,31 +1502,9 @@ fn render_neuromod_section(snap: &NeuromodSnapshot) -> String {
     format!(
         "## current neuromod state\n\
          arousal: {:.2}\n\
-         mode: {mode}\n\
-         context_pressure: {:.2}\n",
-        snap.arousal, snap.context_pressure,
+         mode: {mode}\n",
+        snap.arousal,
     )
-}
-
-fn tool_descriptions(tools: &ToolRegistry, prompts: &crate::prompts::Prompts) -> String {
-    let mut entries: Vec<(String, String)> = tools
-        .iter()
-        .map(|t| {
-            let name = t.name().to_string();
-            let prompt_key = format!("tool_{name}");
-            let desc = prompts
-                .get(&prompt_key)
-                .map(|s| s.trim_end().to_string())
-                .unwrap_or_else(|| format!("{name} — {}", t.description()));
-            (name, desc)
-        })
-        .collect();
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    entries
-        .into_iter()
-        .map(|(_, desc)| desc)
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 async fn execute_step<P, E, A, H>(
@@ -1407,19 +1563,6 @@ where
     // first text-bearing observation in this tick's bundle; fall back to
     // the step's reason when the tick is bare signals only (clock).
     let stim_text = ctx.wm.stim_text().unwrap_or_else(|| reason.clone());
-
-    // Mirror outbound user_message into WM.conversation as a Naomi turn
-    // *before* dispatch, so the planner sees its own reply on the next
-    // cycle's render. Without this, the planner has no record of having
-    // spoken — clock heartbeats keep re-prompting the same response.
-    if tool_name == "user_message" {
-        if let Some(text) = args.get("text").and_then(|v| v.as_str()) {
-            ctx.wm.push_turn(crate::working_memory::Message {
-                role: crate::working_memory::Role::Naomi,
-                text: text.to_string(),
-            });
-        }
-    }
 
     // deep_recall is short-circuited: dispatched in-cycle so it can use
     // cycle-scope refs (embedder, hippo) without an Arc/Mutex refactor.
@@ -1575,7 +1718,6 @@ where
     } else {
         ctx.tools.dispatch(&tool_name, args.clone()).await
     };
-    let outcome_text = render_outcome(&result);
 
     if let Some(tui) = &ctx.tui_bus {
         tui.push_executor(ExecutorEntry {
@@ -1603,16 +1745,13 @@ where
 
     // Project the result into the live conversation ring so the next
     // planner emission sees a properly-keyed `tool` chat turn matching the
-    // assistant's tool_call. Suppressed for purely-internal helpers
-    // (deep_recall) — those don't surface to the model as tool turns.
-    if !is_deep_recall {
-        ctx.wm.push_tool_result(
-            tool_call_id.clone(),
-            result.tool.clone(),
-            result.output.clone(),
-            result.error.clone(),
-        );
-    }
+    // assistant's tool_call.
+    ctx.wm.push_tool_result(
+        tool_call_id.clone(),
+        result.tool.clone(),
+        result.output.clone(),
+        result.error.clone(),
+    );
 
     // Mark the cursor's step Done so plan_exhausted advances and any
     // remaining Ready steps are scheduled on the next cycle.
@@ -1620,40 +1759,39 @@ where
 
     // Take the Outcome readout, closing the CBT loop for this Episode.
     let outcome_signal = readout(ctx, cycle_id, result_event_id, ReadoutKind::Outcome).await?;
+    // Back-attach the Δ to the ToolResult we just pushed: outcome −
+    // candidate, i.e. how much the result moved the amygdala from
+    // where the plan-commit left it. Drives salience-tiered eviction
+    // — surprising results (errors, big wins) hold their slot longer
+    // than routine successes.
+    let tool_result_delta = sub_signal(&outcome_signal, &candidate_signal);
+    ctx.wm.attach_latest_tool_result_delta(tool_result_delta);
     let outcome = render_episode_outcome(&result);
 
-    // Skip Episode write for purely-internal helpers (deep_recall) — they
-    // belong to a planning step, not an external action commit. Sync
-    // External tools always write an Episode.
-    let suppress_episode = is_deep_recall || matches!(call_kind, ExecutorCallKind::Internal);
-    if !suppress_episode {
-        if let Err(e) = write_episode_for_step(
-            ctx,
-            cycle_id,
-            result_event_id,
-            stimulus_event_id,
-            plan_id,
-            step_index,
-            Action {
-                tool_name: tool_name.clone(),
-                args: args.clone(),
-            },
-            reason.clone(),
-            input_signal,
-            candidate_signal,
-            outcome_signal,
-            outcome,
-            &stim_text,
-        )
-        .await
-        {
-            tracing::warn!(error = %e, "Episode write failed; continuing");
-        }
-    } else {
-        // Internal helpers don't write an Episode but should still
-        // surface in WM for planner context (small footprint via
-        // truncated outcome_text).
-        let _ = outcome_text;
+    // Every sync tool the planner picks writes an Episode — including
+    // deep_recall. The selector and amygdala need a learnable signal on
+    // whether the call was useful or wasteful, same as any other choice.
+    if let Err(e) = write_episode_for_step(
+        ctx,
+        cycle_id,
+        result_event_id,
+        stimulus_event_id,
+        plan_id,
+        step_index,
+        Action {
+            tool_name: tool_name.clone(),
+            args: args.clone(),
+        },
+        reason.clone(),
+        input_signal,
+        candidate_signal,
+        outcome_signal,
+        outcome,
+        &stim_text,
+    )
+    .await
+    {
+        tracing::warn!(error = %e, "Episode write failed; continuing");
     }
     if let Some(tui) = &ctx.tui_bus {
         tui.push_plan(PlanSnapshot::from_plan(
@@ -1664,24 +1802,9 @@ where
     Ok(())
 }
 
-/// Render a sync executor result for WM. Compiled-Rust tools must
-/// produce bounded output by their own contract — `read_doc_chunk`
-/// paginates, `list_files` caps `max_entries`, `read_file` enforces
-/// `MAX_MAX_BYTES`, etc. — so this is a straight serialize, no lossy
-/// truncation at the sink. If a sync tool's output ever blows up the
-/// planner prompt, fix the tool, not this function. (The python tool
-/// returns its own bounded shape via `execute_managed`; results land
-/// through the async observation path, not here.)
-fn render_outcome(r: &ExecutorResult) -> String {
-    match &r.error {
-        Some(err) => format!("{} failed: {} - {}", r.tool, err.kind, err.message),
-        None => format!("{} ok: {}", r.tool, r.output),
-    }
-}
-
 #[cfg(test)]
 mod strip_tests {
-    use super::strip_tool_call_blocks;
+    use super::{strip_think_blocks, strip_tool_call_blocks};
 
     #[test]
     fn strips_single_tool_call_keeps_think() {
@@ -1705,6 +1828,44 @@ mod strip_tests {
     fn idle_text_unchanged() {
         let s = "<think>nothing to do</think>";
         assert_eq!(strip_tool_call_blocks(s), s);
+    }
+
+    #[test]
+    fn strip_think_paired_drops_block() {
+        let s = "<think>internal monologue</think>\nhello there";
+        assert_eq!(strip_think_blocks(s), "hello there");
+    }
+
+    #[test]
+    fn strip_think_orphan_close_drops_prefix() {
+        // Qwen3-Thinking's chat template prepends `<think>` implicitly,
+        // so the model output frequently starts mid-think and only
+        // emits the closing tag.
+        let s = "okay let me think about this</think>\n\nhere is the answer";
+        assert_eq!(strip_think_blocks(s), "here is the answer");
+    }
+
+    #[test]
+    fn strip_think_orphan_open_drops_suffix() {
+        // Truncated mid-thought (hit `max_tokens` before emitting
+        // `</think>`). Drop everything from the open to end-of-string;
+        // partial thinking should not surface as user speech.
+        let s = "ok\n<think>let me consider whether this is";
+        assert_eq!(strip_think_blocks(s), "ok");
+    }
+
+    #[test]
+    fn strip_think_handles_multiple_paired_blocks() {
+        let s = "<think>one</think>middle<think>two</think>end";
+        assert_eq!(strip_think_blocks(s), "middleend");
+    }
+
+    #[test]
+    fn strip_think_idle_pure_think_returns_empty() {
+        // Whole emission was a single closed think block — nothing
+        // user-facing.
+        let s = "<think>nothing to say this cycle</think>";
+        assert_eq!(strip_think_blocks(s), "");
     }
 }
 

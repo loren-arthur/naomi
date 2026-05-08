@@ -12,20 +12,29 @@
 //!
 //! What recovery acts on:
 //! - `Observation` → `wm.apply_observation` (mirrors the live cycle's first step)
-//! - `PlanCommit` → `wm.apply_plan_commit`
+//! - `PlannerProposal` → if `reasoning_text` carries free text outside
+//!   `<think>` and `<tool_call>` blocks, stash it as pending speech for
+//!   this cycle. The latest proposal in a cycle wins (retries overwrite).
+//! - `PlanCommit` → `wm.apply_plan_commit`; flush any pending speech as
+//!   a `Role::Naomi` turn (mirrors `cycle::deliver_speech` on the
+//!   committed-plan path).
 //! - `ExecutorCall { External } + ExecutorResult` (paired by tool name)
-//!   → `wm.apply_executor_result(render_outcome(...))`; if the tool was
-//!   `user_message`, also push a `Role::Naomi` turn so dialogue is
-//!   visible (this mirrors `cycle.rs::execute_step`).
-//! - `NapEnd` → `wm.nap_clear()` then push a `Role::System` "(nap summary) ..." turn.
-//! - `SleepCycleEnd` → `wm.nap_clear()` (no reseed; sleep is consolidation).
+//!   → `wm.apply_executor_result(render_outcome(...))`.
+//! - `CycleEnd` → flush any still-pending speech (the idle path: model
+//!   emitted prose with no tool calls), then commit the cycle.
+//! - `NapEnd` → cycle-boundary commit only. Nap doesn't clear WM in
+//!   production any more (WM is salience-tiered + byte-bounded at
+//!   request build time), so recovery doesn't either.
+//! - `SleepCycleEnd` → `wm.nap_clear()` (sleep is the consolidation /
+//!   training boundary; clearing keeps offline pipeline from
+//!   competing with stale wake state).
 //! - `NeuromodSnapshot` → keep the latest into the recovered `NeuromodBus`.
 //! - `AmygdalaStateCheckpoint` → remember the latest `state_blob_ref` path.
 //!
 //! What recovery ignores (informational / sleep-side / annotations):
 //! `WorkingMemoryUpdate`, `HippoRetrieval`, `HippoRetrievalAnnotation`,
-//! `AmygdalaReadout`, `PlannerProposal`, `Interrupt`, `Override`,
-//! `HippoWrite`, `CycleEnd`, `NapStart`, `SleepCycleStart`, `Reflection`,
+//! `AmygdalaReadout`, `Interrupt`, `Override`,
+//! `HippoWrite`, `NapStart`, `SleepCycleStart`, `Reflection`,
 //! `OutcomeLabel`, `PlannerPreference`, `TrainingRun`, and internal
 //! `ExecutorCall`s. The hippocampus index is not rebuilt here; it is
 //! independent persistence in its own crate (or re-bulk-ingested from
@@ -37,6 +46,7 @@ use naomi_trace::{Event, ExecutorCallKind, Payload};
 use tracing::warn;
 
 use crate::config::OrchestratorError;
+use crate::cycle::extract_user_facing_text;
 use crate::neuromod::NeuromodBus;
 use crate::working_memory::{Message, Role, WorkingMemory};
 
@@ -123,6 +133,11 @@ struct RecoveryState {
     pending_wm: WorkingMemory,
     /// Pending external `ExecutorCall` waiting for its `ExecutorResult`.
     pending_call: Option<PendingCall>,
+    /// Latest user-facing text seen on a `PlannerProposal` this cycle,
+    /// awaiting flush at `PlanCommit` (active path) or `CycleEnd` (idle
+    /// path). Retries within a cycle overwrite — only the final emission
+    /// gets pushed as a Naomi turn.
+    pending_speech: Option<String>,
     bus: NeuromodBus,
     last_checkpoint_path: Option<PathBuf>,
     cycles_recovered: usize,
@@ -132,10 +147,6 @@ struct RecoveryState {
 
 struct PendingCall {
     tool: String,
-    /// Text we'd pushed as Naomi's turn (only set for `user_message`).
-    /// We mirror cycle.rs by pushing the turn at call time, so nothing
-    /// to do here other than tracking that it happened.
-    pushed_turn: bool,
 }
 
 impl RecoveryState {
@@ -147,28 +158,19 @@ impl RecoveryState {
                     self.pending_turn_delta += 1;
                 }
             }
+            Payload::PlannerProposal(p) => {
+                let text = extract_user_facing_text(&p.reasoning_text);
+                self.pending_speech = if text.is_empty() { None } else { Some(text) };
+            }
             Payload::PlanCommit(commit) => {
                 self.pending_wm.apply_plan_commit(commit.plan);
+                self.flush_pending_speech();
             }
             Payload::ExecutorCall(call) => {
                 // Only external calls advance WM cursor; internal helpers
                 // are invisible to working memory.
                 if let ExecutorCallKind::External { .. } = call.kind {
-                    let mut pushed_turn = false;
-                    if call.tool == "user_message" {
-                        if let Some(text) = call.args.get("text").and_then(|v| v.as_str()) {
-                            self.pending_wm.push_turn(Message {
-                                role: Role::Naomi,
-                                text: text.to_string(),
-                            });
-                            self.pending_turn_delta += 1;
-                            pushed_turn = true;
-                        }
-                    }
-                    self.pending_call = Some(PendingCall {
-                        tool: call.tool,
-                        pushed_turn,
-                    });
+                    self.pending_call = Some(PendingCall { tool: call.tool });
                 }
             }
             Payload::ExecutorResult(result) => {
@@ -186,31 +188,35 @@ impl RecoveryState {
                         warn!(
                             expected = %pending.tool,
                             got = %result.tool,
-                            pushed_turn = pending.pushed_turn,
                             "ExecutorResult tool mismatch during recovery; skipping",
                         );
                     }
                 }
             }
-            Payload::NapEnd(end) => {
-                self.pending_wm.nap_clear();
-                if !end.summary_text.is_empty() {
-                    self.pending_wm.push_turn(Message {
-                        role: Role::System,
-                        text: format!("(nap summary) {}", end.summary_text),
-                    });
-                }
-                // NapEnd is a cycle-boundary-equivalent emitted by the
-                // pump, not by run_cycle. Commit immediately.
+            Payload::NapEnd(_) => {
+                // Nap no longer clears WM — it's just the hippo
+                // consolidation pass. WM is byte-bounded and salience-
+                // tiered at request time, so there's no static cap to
+                // wipe + re-seed. Old traces with non-empty
+                // `summary_text` are ignored on replay (the field is
+                // retained in the schema but no longer populated).
+                // Commit the in-flight cycle since NapStart/NapEnd
+                // marks a cycle-boundary emitted by the pump.
                 self.commit_cycle(/*nap_or_sleep=*/ true);
                 self.pending_call = None;
+                self.pending_speech = None;
             }
             Payload::SleepCycleEnd(_) => {
                 self.pending_wm.nap_clear();
                 self.commit_cycle(true);
                 self.pending_call = None;
+                self.pending_speech = None;
             }
             Payload::CycleEnd(_) => {
+                // Idle path: planner emitted prose-only with no PlanCommit.
+                // Flush any speech that's still pending so it survives
+                // into the recovered conversation.
+                self.flush_pending_speech();
                 self.commit_cycle(false);
                 // ExecutorCall without a result is dropped at cycle end.
                 self.pending_call = None;
@@ -218,7 +224,9 @@ impl RecoveryState {
             Payload::NeuromodSnapshot(snap) => {
                 self.bus.arousal = snap.arousal;
                 self.bus.mode = snap.mode;
-                self.bus.context_pressure = snap.context_pressure;
+                // `context_pressure` from the trace is no longer
+                // routed back to the live bus — it's a derived,
+                // per-cycle byte measurement, not a persistent state.
             }
             Payload::AmygdalaStateCheckpoint(cp) => {
                 self.last_checkpoint_path = Some(PathBuf::from(cp.state_blob_ref));
@@ -228,7 +236,6 @@ impl RecoveryState {
             | Payload::HippoRetrieval(_)
             | Payload::HippoRetrievalAnnotation(_)
             | Payload::AmygdalaReadout(_)
-            | Payload::PlannerProposal(_)
             | Payload::Interrupt(_)
             | Payload::Override(_)
             | Payload::HippoWrite(_)
@@ -246,6 +253,20 @@ impl RecoveryState {
             | Payload::ReflectionPromptStats(_)
             | Payload::SleepPhase(_)
             | Payload::SleepProgress(_) => {}
+        }
+    }
+
+    /// Push any pending Naomi speech (from the latest `PlannerProposal`
+    /// in this cycle) onto the conversation ring. Called at PlanCommit
+    /// (active-path emission) and at CycleEnd (idle-path emission), so
+    /// each cycle pushes at most one Naomi turn.
+    fn flush_pending_speech(&mut self) {
+        if let Some(text) = self.pending_speech.take() {
+            self.pending_wm.push_turn(Message {
+                role: Role::Naomi,
+                text,
+            });
+            self.pending_turn_delta += 1;
         }
     }
 
@@ -298,9 +319,8 @@ fn render_outcome(
 mod tests {
     use super::*;
     use naomi_trace::{
-        Action, CycleEnd, CycleId, Event, ExecutorCall, ExecutorCallKind, ExecutorResult, NapEnd,
-        Observation, Payload, Plan, PlanCommit, PlanId, Sensitivity, Step, TerminalStatus,
-        event::Clock,
+        Action, CycleEnd, CycleId, Event, NapEnd, Observation, Payload, Plan, PlanCommit, PlanId,
+        PlannerProposal, Sensitivity, Step, TerminalStatus, event::Clock,
     };
     use serde_json::json;
     use std::path::PathBuf;
@@ -352,55 +372,37 @@ mod tests {
         )
     }
 
-    fn plan_commit_event(clock: &Clock, cycle: CycleId, reply: &str) -> Event {
+    /// Build a `PlannerProposal` event that carries `reply` as Naomi's
+    /// user-facing speech. The proposal advertises an empty candidate
+    /// list (idle path): in the new design, free text in `reasoning_text`
+    /// IS the speech act — no tool call needed for "say something."
+    fn planner_speech(clock: &Clock, cycle: CycleId, reply: &str) -> Event {
         Event::new(
             clock,
             cycle,
             None,
             None,
-            Payload::PlanCommit(PlanCommit {
-                plan: Plan {
-                    plan_id: PlanId::new(),
-                    steps: vec![Step {
-                        action: Action {
-                            tool_name: "user_message".into(),
-                            args: json!({"text": reply}),
-                        },
-                        reason: "answer the greeting".into(),
-                    }],
-                    parent: None,
-                },
-                source_proposal_id: naomi_trace::EventId::new(),
+            Payload::PlannerProposal(PlannerProposal {
+                iteration_n: 0,
+                candidates: Vec::new(),
+                reasoning_text: reply.into(),
             }),
         )
     }
 
-    fn user_message_call(clock: &Clock, cycle: CycleId, reply: &str) -> Event {
+    /// Same as `planner_speech` but wraps the rationale in `<think>` tags
+    /// so the test exercises the strip logic (think content must be
+    /// stripped before becoming a Naomi turn).
+    fn planner_speech_with_think(clock: &Clock, cycle: CycleId, think: &str, reply: &str) -> Event {
         Event::new(
             clock,
             cycle,
             None,
             None,
-            Payload::ExecutorCall(ExecutorCall {
-                tool: "user_message".into(),
-                args: json!({"text": reply}),
-                kind: ExecutorCallKind::External { step_index: 0 },
-            }),
-        )
-    }
-
-    fn user_message_result(clock: &Clock, cycle: CycleId) -> Event {
-        Event::new(
-            clock,
-            cycle,
-            None,
-            None,
-            Payload::ExecutorResult(ExecutorResult {
-                tool: "user_message".into(),
-                output: json!({"delivered": true}),
-                error: None,
-                latency_ms: 1,
-                job_id: None,
+            Payload::PlannerProposal(PlannerProposal {
+                iteration_n: 0,
+                candidates: Vec::new(),
+                reasoning_text: format!("<think>{think}</think>\n{reply}"),
             }),
         )
     }
@@ -424,9 +426,9 @@ mod tests {
         let cycle = CycleId::new();
         let events = vec![
             obs_event(&clock, cycle, "hi"),
-            plan_commit_event(&clock, cycle, "hello back"),
-            user_message_call(&clock, cycle, "hello back"),
-            user_message_result(&clock, cycle),
+            // Planner emits prose with no tool calls — pure speech act.
+            // Wrap rationale in `<think>` so we also verify the strip.
+            planner_speech_with_think(&clock, cycle, "be friendly", "hello back"),
             cycle_end(&clock, cycle),
         ];
         write_events(&dir, &events);
@@ -441,11 +443,115 @@ mod tests {
         assert_eq!(rec.wm.conversation.turns[0].role, Role::User);
         assert_eq!(rec.wm.conversation.turns[0].text, "hi");
         assert_eq!(rec.wm.conversation.turns[1].role, Role::Naomi);
-        assert_eq!(rec.wm.conversation.turns[1].text, "hello back");
-        // After ExecutorResult the cursor advances past the last step, so
-        // the plan is exhausted.
+        assert_eq!(
+            rec.wm.conversation.turns[1].text, "hello back",
+            "<think> rationale should be stripped from the Naomi turn",
+        );
         assert!(rec.wm.plan_exhausted());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn planner_proposal_with_only_think_does_not_push_turn() {
+        // Idle cycle where the model deliberately stayed silent: the
+        // entire emission is inside `<think>`, so there's no speech for
+        // the user to see. Recovery should NOT push a Naomi turn.
+        let dir = temp_events_dir("silent_think");
+        let clock = Clock::new();
+        let cycle = CycleId::new();
+        let events = vec![
+            obs_event(&clock, cycle, "hi"),
+            Event::new(
+                &clock,
+                cycle,
+                None,
+                None,
+                Payload::PlannerProposal(PlannerProposal {
+                    iteration_n: 0,
+                    candidates: Vec::new(),
+                    reasoning_text: "<think>nothing pressing — stay quiet</think>".into(),
+                }),
+            ),
+            cycle_end(&clock, cycle),
+        ];
+        write_events(&dir, &events);
+
+        let rec = recover(&dir.join("events")).await.unwrap();
+        assert_eq!(rec.wm.conversation.turns.len(), 1, "only the user obs");
+        assert_eq!(rec.wm.conversation.turns[0].role, Role::User);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn planner_proposal_with_plan_commit_pushes_speech_at_commit() {
+        // Active path: model speaks AND commits a plan in the same cycle.
+        // The Naomi turn should land at PlanCommit (mirroring
+        // `cycle::deliver_speech` on the plan path), with the executor
+        // call advancing the cursor afterwards.
+        use naomi_trace::{ExecutorCall, ExecutorCallKind, ExecutorResult};
+        let dir = temp_events_dir("active_speech");
+        let clock = Clock::new();
+        let cycle = CycleId::new();
+        let plan_commit = Event::new(
+            &clock,
+            cycle,
+            None,
+            None,
+            Payload::PlanCommit(PlanCommit {
+                plan: Plan {
+                    plan_id: PlanId::new(),
+                    steps: vec![Step {
+                        action: Action {
+                            tool_name: "deep_recall".into(),
+                            args: json!({"query": "weather"}),
+                        },
+                        reason: "look up the answer".into(),
+                    }],
+                    parent: None,
+                },
+                source_proposal_id: naomi_trace::EventId::new(),
+            }),
+        );
+        let exec_call = Event::new(
+            &clock,
+            cycle,
+            None,
+            None,
+            Payload::ExecutorCall(ExecutorCall {
+                tool: "deep_recall".into(),
+                args: json!({"query": "weather"}),
+                kind: ExecutorCallKind::External { step_index: 0 },
+            }),
+        );
+        let exec_result = Event::new(
+            &clock,
+            cycle,
+            None,
+            None,
+            Payload::ExecutorResult(ExecutorResult {
+                tool: "deep_recall".into(),
+                output: json!({"hits": []}),
+                error: None,
+                latency_ms: 1,
+                job_id: None,
+            }),
+        );
+        let events = vec![
+            obs_event(&clock, cycle, "what's the weather?"),
+            planner_speech(&clock, cycle, "let me check"),
+            plan_commit,
+            exec_call,
+            exec_result,
+            cycle_end(&clock, cycle),
+        ];
+        write_events(&dir, &events);
+
+        let rec = recover(&dir.join("events")).await.unwrap();
+        assert_eq!(rec.wm.conversation.turns.len(), 2);
+        assert_eq!(rec.wm.conversation.turns[1].role, Role::Naomi);
+        assert_eq!(rec.wm.conversation.turns[1].text, "let me check");
+        assert!(rec.wm.plan_exhausted());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -458,9 +564,7 @@ mod tests {
         let events = vec![
             // Complete cycle 1.
             obs_event(&clock, cycle1, "first"),
-            plan_commit_event(&clock, cycle1, "ack-first"),
-            user_message_call(&clock, cycle1, "ack-first"),
-            user_message_result(&clock, cycle1),
+            planner_speech(&clock, cycle1, "ack-first"),
             cycle_end(&clock, cycle1),
             // Partial cycle 2 — Observation only, no CycleEnd.
             obs_event(&clock, cycle2, "second"),
@@ -486,7 +590,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nap_clears_then_post_nap_turns_survive() {
+    async fn nap_does_not_clear_pre_nap_turns() {
+        // Nap is just hippo consolidation now; WM persists across it.
+        // Pre-nap dialogue must still be present after replay.
         let dir = temp_events_dir("nap");
         let clock = Clock::new();
         let pre = CycleId::new();
@@ -498,23 +604,19 @@ mod tests {
             None,
             None,
             Payload::NapEnd(NapEnd {
-                summary_text: "we were debugging the build".into(),
+                summary_text: String::new(),
             }),
         );
         let events = vec![
             // Pre-nap cycle.
             obs_event(&clock, pre, "pre-nap-user"),
-            plan_commit_event(&clock, pre, "pre-nap-naomi"),
-            user_message_call(&clock, pre, "pre-nap-naomi"),
-            user_message_result(&clock, pre),
+            planner_speech(&clock, pre, "pre-nap-naomi"),
             cycle_end(&clock, pre),
-            // Nap.
+            // Nap (no summary, no WM clear).
             nap,
             // Post-nap cycle.
             obs_event(&clock, post, "post-nap-user"),
-            plan_commit_event(&clock, post, "post-nap-naomi"),
-            user_message_call(&clock, post, "post-nap-naomi"),
-            user_message_result(&clock, post),
+            planner_speech(&clock, post, "post-nap-naomi"),
             cycle_end(&clock, post),
         ];
         write_events(&dir, &events);
@@ -527,16 +629,8 @@ mod tests {
             .iter()
             .map(|t| t.text.as_str())
             .collect();
-        assert!(
-            !texts.iter().any(|t| t.contains("pre-nap")),
-            "pre-nap turns should be cleared: {texts:?}",
-        );
-        assert!(
-            texts
-                .iter()
-                .any(|t| t.starts_with("(nap summary) we were debugging")),
-            "nap summary turn missing: {texts:?}",
-        );
+        assert!(texts.contains(&"pre-nap-user"), "pre-nap user obs survives: {texts:?}");
+        assert!(texts.contains(&"pre-nap-naomi"), "pre-nap naomi turn survives: {texts:?}");
         assert!(texts.contains(&"post-nap-user"));
         assert!(texts.contains(&"post-nap-naomi"));
         // Two real cycles ran (pre + post); the nap is not counted.

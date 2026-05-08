@@ -76,10 +76,18 @@ class MainScreen(Screen):
         text = event.value.strip()
         if not text:
             return
-        ok = await self._ipc.submit_input(text)
+        # Optimistic render: show the line immediately as pending so the
+        # user gets instant feedback. The daemon's Observation echo will
+        # later flip it to confirmed (see state._handle_observation).
         inp = self.query_one(Input)
         inp.value = ""
+        line = self._state.add_optimistic_user_chat(text)
+        try:
+            ok = await self._ipc.submit_input(text)
+        except Exception:  # noqa: BLE001 — surface as a failed line, not a crash
+            ok = False
         if not ok:
+            self._state.mark_optimistic_failed(line)
             self.app.bell()
 
     # Screen-level scroll actions: route page-up/page-down to the chat

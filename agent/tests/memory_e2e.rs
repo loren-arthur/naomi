@@ -27,7 +27,7 @@ use naomi_inference::{
 use naomi_trace::AmygdalaSignal;
 use naomi_orchestrator::dev_stubs::StubPlanner;
 use naomi_orchestrator::executor::ToolRegistry;
-use naomi_orchestrator::UserMessageTool;
+use naomi_orchestrator::SpeechSink;
 use naomi_orchestrator::hippocampus::FusedRetrievalConfig;
 use naomi_orchestrator::sensor::Sensor;
 use naomi_orchestrator::sleep::training::TrainingMode;
@@ -389,6 +389,7 @@ async fn consolidation_writes_event_and_updates_index() {
         lifecycle: LifecycleHandle::new(),
         last_sleep: Arc::new(TokioMutex::new(None)),
         tui_bus: None,
+        speech_sink: SpeechSink::default(),
         supervisor: None,
     };
 
@@ -521,10 +522,9 @@ async fn episode_boundary_progression() {
     let mut wm = WorkingMemory::default();
     let mut bus = NeuromodBus::default();
     let mut hippo = InMemoryHippocampus::new(8);
-    // StubPlanner emits a `user_message` tool call; register the tool so
-    // the executor can dispatch it.
-    let mut tools = ToolRegistry::new();
-    tools.register(Arc::new(UserMessageTool::default()));
+    // StubPlanner emits free text in `content`; the cycle's speech path
+    // surfaces it without a tool call, so the registry stays empty here.
+    let tools = ToolRegistry::new();
     let (jobs, _job_completions) = naomi_orchestrator::JobRegistry::new();
 
     use naomi_trace::{Observation, Sensitivity};
@@ -546,6 +546,7 @@ async fn episode_boundary_progression() {
             thread_id: None,
             adapter_id: None,
             tui_bus: None,
+            speech_sink: SpeechSink::default(),
         };
         let obs = Observation {
             channel: "chat".into(),
@@ -871,8 +872,8 @@ async fn graph_channel_surfaces_entity_anchored_episodes() {
 // ---------------------------------------------------------------------------
 
 struct EligibilityJudge {
-    eligible_commit: String,
-    ineligible_commit: String,
+    eligible_target: String,
+    ineligible_target: String,
 }
 
 #[async_trait]
@@ -885,13 +886,13 @@ impl ReflectionJudge for EligibilityJudge {
             "summary": "eligibility test",
             "outcome_labels": [
                 {
-                    "target_event_id": self.eligible_commit,
+                    "target_event_id": self.eligible_target,
                     "label_kind": "goal_progress",
                     "value": 0.9,
                     "rationale": "clears RPE floor and salience"
                 },
                 {
-                    "target_event_id": self.ineligible_commit,
+                    "target_event_id": self.ineligible_target,
                     "label_kind": "goal_progress",
                     "value": 0.9,
                     "rationale": "clears RPE but cycle has no salience"
@@ -910,8 +911,9 @@ impl ReflectionJudge for EligibilityJudge {
 
 /// Forge a trace with two cycles. The first has high amygdala valence
 /// so it clears the AND rule's salience half; the second has zero
-/// valence so it does not. Returns the two PlanCommit ids and the two
-/// HippoWrite episode ids.
+/// valence so it does not. Returns the two `ExecutorResult` event ids
+/// (the canonical `goal_progress` target) and the two `HippoWrite`
+/// episode ids.
 async fn forge_two_cycle_trace_for_eligibility(
     dir: &std::path::Path,
 ) -> (
@@ -996,6 +998,39 @@ async fn forge_two_cycle_trace_for_eligibility(
         let commit_id = commit.event_id;
         trace.write(commit).await.unwrap();
 
+        // GoalProgress labels target ExecutorResult events (see
+        // reflection::label_target_matches). Forge a noop call+result
+        // pair so the eligibility judge has something valid to label.
+        let call = Event::new(
+            clock,
+            cycle,
+            Some(commit_id),
+            None,
+            Payload::ExecutorCall(naomi_trace::ExecutorCall {
+                tool: "noop".into(),
+                args: json!({}),
+                kind: naomi_trace::ExecutorCallKind::Internal,
+            }),
+        );
+        let call_id = call.event_id;
+        trace.write(call).await.unwrap();
+
+        let result = Event::new(
+            clock,
+            cycle,
+            Some(call_id),
+            None,
+            Payload::ExecutorResult(naomi_trace::ExecutorResult {
+                tool: "noop".into(),
+                output: json!({}),
+                error: None,
+                latency_ms: 1,
+                job_id: None,
+            }),
+        );
+        let result_id = result.event_id;
+        trace.write(result).await.unwrap();
+
         let episode_id = naomi_trace::EpisodeId::new();
         let hw = Event::new(
             clock,
@@ -1027,22 +1062,22 @@ async fn forge_two_cycle_trace_for_eligibility(
         );
         trace.write(end).await.unwrap();
 
-        (commit_id, episode_id)
+        (result_id, episode_id)
     }
 
     // Give the eligible cycle a higher replay_priority so the sampler
     // makes it the batch primary; the ineligible cycle becomes
     // context. With batch_size_context=1, both are visible so the
-    // judge's per-commit labels both find their target events.
-    let (eligible_commit, eligible_episode) = one_cycle(&trace, &clock, 0.8, 0.9).await;
-    let (ineligible_commit, ineligible_episode) = one_cycle(&trace, &clock, 0.0, 0.3).await;
+    // judge's per-result labels both find their target events.
+    let (eligible_result, eligible_episode) = one_cycle(&trace, &clock, 0.8, 0.9).await;
+    let (ineligible_result, ineligible_episode) = one_cycle(&trace, &clock, 0.0, 0.3).await;
 
     trace.fsync().await.unwrap();
     trace.shutdown().await.unwrap();
 
     (
-        eligible_commit.to_string(),
-        ineligible_commit.to_string(),
+        eligible_result.to_string(),
+        ineligible_result.to_string(),
         eligible_episode,
         ineligible_episode,
     )
@@ -1051,7 +1086,7 @@ async fn forge_two_cycle_trace_for_eligibility(
 #[tokio::test]
 async fn eligibility_filters_shy_and_populates_sleep_cycle_end() {
     let dir = temp_dir("eligibility");
-    let (eligible_commit, ineligible_commit, eligible_episode, ineligible_episode) =
+    let (eligible_target, ineligible_target, eligible_episode, ineligible_episode) =
         forge_two_cycle_trace_for_eligibility(&dir).await;
 
     let mut hippo = InMemoryHippocampus::new(8);
@@ -1093,8 +1128,8 @@ async fn eligibility_filters_shy_and_populates_sleep_cycle_end() {
         ..Default::default()
     };
     let judge = EligibilityJudge {
-        eligible_commit,
-        ineligible_commit,
+        eligible_target,
+        ineligible_target,
     };
 
     let mut ctx = SleepCtx {

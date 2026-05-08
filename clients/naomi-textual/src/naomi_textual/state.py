@@ -8,11 +8,44 @@ the firehose — lets us bound memory (capped deques) in one place.
 
 from __future__ import annotations
 
+import re
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
+
+# Strip blocks (including the tags) from raw model output to recover
+# what Naomi said *to the user*. DOTALL so blocks may span lines.
+_TOOL_CALL_RE = re.compile(r"<tool_call>.*?</tool_call>", re.DOTALL)
+# Paired think block.
+_THINK_PAIR_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
+# Orphan close: Qwen3-Thinking's chat template prepends `<think>`
+# implicitly, so the model's output often contains only `</think>`.
+# Treat everything up to and including the close as thinking.
+_THINK_ORPHAN_CLOSE_RE = re.compile(r"\A.*?</think>", re.DOTALL)
+# Orphan open with no close: truncated mid-thought. Drop from `<think>`
+# to end-of-string rather than surface partial thinking.
+_THINK_ORPHAN_OPEN_RE = re.compile(r"<think>.*\Z", re.DOTALL)
+
+
+def _extract_user_facing_text(raw: str) -> str:
+    """Strip `<think>` and `<tool_call>` blocks from a planner emission.
+
+    Mirrors `cycle::extract_user_facing_text` on the Rust side: anything
+    left over is what the user reads. Empty when the model thought +
+    acted with no narration.
+    """
+    out = _TOOL_CALL_RE.sub("", raw)
+    out = _THINK_PAIR_RE.sub("", out)
+    # Apply orphan-close before orphan-open: the close form anchors at
+    # start-of-string, so it only fires if no `<think>` opener already
+    # got stripped above.
+    if "</think>" in out:
+        out = _THINK_ORPHAN_CLOSE_RE.sub("", out, count=1)
+    if "<think>" in out:
+        out = _THINK_ORPHAN_OPEN_RE.sub("", out, count=1)
+    return out.strip()
 
 
 def _parse_ts(s: str | None) -> datetime | None:
@@ -36,6 +69,13 @@ class ChatLine:
     who: str  # "user" | "naomi"
     text: str
     ts: datetime | None = None
+    # Optimistic-render state for user-sent lines: `pending` is set when
+    # the TUI shows the line locally before the daemon has echoed it
+    # back via the trace; `failed` is set when the POST /input call
+    # errored. Both flags clear once an Observation with matching text
+    # confirms the message landed.
+    pending: bool = False
+    failed: bool = False
 
 
 @dataclass
@@ -164,6 +204,11 @@ class AppState:
         self._seen_order: deque[str] = deque()
         self._seen_set: set[str] = set()
 
+    # Synthetic event types emitted by local-only state mutations (no
+    # `event_id`, no trace counterpart). The chat pane subscribes to
+    # these to redraw on optimistic-state transitions.
+    LOCAL_CHAT_EVENT = "_local_chat"
+
     def subscribe(self, fn: Callable[[dict[str, Any]], None]) -> None:
         self._subs.append(fn)
 
@@ -209,6 +254,39 @@ class AppState:
 
         self._notify(ev)
 
+    # ------------------------------------------------------------------
+    # Optimistic chat helpers
+    # ------------------------------------------------------------------
+
+    def add_optimistic_user_chat(self, text: str, ts: datetime | None = None) -> ChatLine:
+        """Append a user chat line in `pending` state and notify subscribers.
+
+        The TUI calls this immediately when the user submits an input,
+        before POST /input completes — so the chat shows the message
+        right away. The daemon's Observation echo will later confirm
+        it via `confirm_pending_user_chat`.
+        """
+        line = ChatLine(who="user", text=text, ts=ts or datetime.now(), pending=True)
+        self.chat.append(line)
+        self._notify({"type": self.LOCAL_CHAT_EVENT})
+        return line
+
+    def confirm_pending_user_chat(self, text: str, ts: datetime | None) -> bool:
+        """Clear `pending` on the oldest matching user line; return True if found."""
+        for line in self.chat:
+            if line.who == "user" and line.pending and line.text == text:
+                line.pending = False
+                line.failed = False
+                if ts is not None:
+                    line.ts = ts
+                return True
+        return False
+
+    def mark_optimistic_failed(self, line: ChatLine) -> None:
+        line.pending = False
+        line.failed = True
+        self._notify({"type": self.LOCAL_CHAT_EVENT})
+
     # Note: handlers below are module-level functions that take state as
     # first arg. This keeps the dispatch table flat and easy to read.
 
@@ -225,7 +303,14 @@ def _handle_observation(state: AppState, ev: dict[str, Any], data: dict[str, Any
         text = raw.get("text") if isinstance(raw, dict) else None
         if not text:
             return
-        state.chat.append(ChatLine(who="user", text=str(text), ts=ts))
+        text_s = str(text)
+        # If the TUI optimistically rendered this message before POST
+        # /input round-tripped, clear its pending flag instead of
+        # appending a duplicate. Backfill / replays from other clients
+        # fall through to the append branch.
+        if state.confirm_pending_user_chat(text_s, ts):
+            return
+        state.chat.append(ChatLine(who="user", text=text_s, ts=ts))
         return
     if channel == "tool_result" and isinstance(raw, dict):
         # Async tool completions (today: only `python`) arrive as Observations,
@@ -275,10 +360,6 @@ def _handle_executor_call(state: AppState, ev: dict[str, Any], data: dict[str, A
             "phase": "call",
         }
     )
-    if tool == "user_message":
-        text = args.get("text") if isinstance(args, dict) else None
-        if text:
-            state.chat.append(ChatLine(who="naomi", text=str(text), ts=ts))
 
 
 def _handle_executor_result(state: AppState, ev: dict[str, Any], data: dict[str, Any], ts) -> None:
@@ -370,6 +451,12 @@ def _handle_planner_proposal(
     else:
         source = "planner"
     state.thinking.append({"source": source, "text": text, "ts": ts})
+    # Anything outside `<think>` and `<tool_call>` is what Naomi said to
+    # the user. Surface it in chat. The cycle handles persistence; here
+    # we only render.
+    speech = _extract_user_facing_text(text)
+    if speech:
+        state.chat.append(ChatLine(who="naomi", text=speech, ts=ts))
 
 
 def _handle_reflection(state: AppState, ev: dict[str, Any], data: dict[str, Any], ts) -> None:

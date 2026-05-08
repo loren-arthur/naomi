@@ -13,15 +13,15 @@ use async_trait::async_trait;
 use naomi_inference::{
     AmygdalaTrunk, ChatCompletionRequest, ChatCompletionResponse, EmbedRequest, EmbedResponse,
     Embedder, InferenceError, NaomiId, Planner, ReadoutKind, ReadoutResponse, RenderedEvent,
-    SessionId, ToolCall, ToolCallFunction, Usage,
+    SessionId, Usage,
 };
 use naomi_trace::AmygdalaSignal;
-use uuid::Uuid;
 
-/// Planner that responds to a chat turn by echoing it back via a single
-/// `user_message` tool call, and otherwise stays idle (no tool calls).
-/// Emits hermes-format native `tool_calls` on the `ChatCompletionResponse`,
-/// matching what Qwen3 produces in production.
+/// Planner that responds to a chat turn by echoing it back as free text
+/// (the cycle treats anything outside `<think>` and `<tool_call>` as a
+/// message to the user), and otherwise stays idle (no content, no tool
+/// calls). Mirrors the production shape: a real Qwen3 emission would
+/// usually wrap reasoning in `<think>...</think>` and put speech outside.
 pub struct StubPlanner;
 
 impl StubPlanner {
@@ -96,34 +96,26 @@ impl Planner for StubPlanner {
         }
         match Self::latest_user_turn(&req) {
             Some(turn) => {
-                // Build a hermes-format tool call: name + JSON-encoded
-                // arguments string. The cycle's `parse_native_tool_calls`
-                // routes this to the `user_message` tool.
-                let args = serde_json::json!({
-                    "text": format!("(stub) I heard: {turn}"),
-                    "reason": "echo the user's message back so they know I'm here",
-                });
-                let tool_call = ToolCall {
-                    id: format!("call_{}", Uuid::new_v4().simple()),
-                    call_type: "function".into(),
-                    function: ToolCallFunction {
-                        name: "user_message".into(),
-                        arguments: args.to_string(),
-                    },
-                };
+                // Free text outside `<think>` is what the user reads.
+                // No tool call needed — the cycle pulls the speech out of
+                // `content` and routes it through `SpeechSink`.
+                let text = format!(
+                    "<think>echo the user's message back so they know I'm here</think>\n(stub) I heard: {turn}"
+                );
                 Ok(ChatCompletionResponse {
-                    text: "I should acknowledge what the user said.".to_string(),
+                    text,
                     structured: None,
-                    tool_calls: vec![tool_call],
+                    tool_calls: Vec::new(),
                     usage: Usage::default(),
                 })
             }
             None => {
-                // No tool calls = idle. The cycle interprets an empty
-                // tool_calls list as "do nothing this tick" and
-                // re-engages on the next observation.
+                // No content + no tool calls = idle. The cycle treats this
+                // as "do nothing this tick" and re-engages on the next
+                // observation. Wrapping the rationale in `<think>` keeps
+                // the trace readable without speaking to the user.
                 Ok(ChatCompletionResponse {
-                    text: "Nothing pressing — stay idle.".to_string(),
+                    text: "<think>Nothing pressing — stay idle.</think>".to_string(),
                     structured: None,
                     tool_calls: Vec::new(),
                     usage: Usage::default(),
@@ -275,7 +267,7 @@ mod tests {
     use naomi_inference::{ChatMessage, SamplingConfig};
 
     #[tokio::test]
-    async fn planner_chat_turn_emits_user_message_tool_call() {
+    async fn planner_chat_turn_emits_speech_in_content() {
         let planner = StubPlanner::new();
         let req = ChatCompletionRequest {
             naomi_id: NaomiId::new(),
@@ -287,15 +279,13 @@ mod tests {
             sampling: SamplingConfig::default(),
         };
         let resp = planner.propose(req).await.unwrap();
-        assert_eq!(resp.tool_calls.len(), 1, "expected one tool call");
-        let tc = &resp.tool_calls[0];
-        assert_eq!(tc.function.name, "user_message");
-        assert_eq!(tc.call_type, "function");
-        let parsed: serde_json::Value =
-            serde_json::from_str(&tc.function.arguments).expect("arguments parse as JSON");
-        let text = parsed.get("text").and_then(|v| v.as_str()).unwrap();
-        assert!(text.contains("hello there"), "got: {text}");
-        assert!(parsed.get("reason").and_then(|v| v.as_str()).is_some());
+        assert!(resp.tool_calls.is_empty(), "speech goes in content, not tool calls");
+        assert!(resp.text.contains("hello there"), "got: {}", resp.text);
+        assert!(
+            resp.text.contains("<think>"),
+            "stub should put rationale in <think>, got: {}",
+            resp.text
+        );
     }
 
     #[tokio::test]

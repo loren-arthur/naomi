@@ -693,6 +693,7 @@ pub async fn run_worker(socket_path: PathBuf, data_dir: PathBuf) -> Result<()> {
     // calls resolve cleanly. Same for scratch.
     let _ = tokio::fs::create_dir_all(data_dir.join("skills")).await;
     let _ = tokio::fs::create_dir_all(data_dir.join("scratch")).await;
+    let _ = tokio::fs::create_dir_all(data_dir.join("bash_jobs")).await;
 
     if let Some(parent) = socket_path.parent() {
         tokio::fs::create_dir_all(parent).await.ok();
@@ -921,8 +922,8 @@ pub async fn run_worker(socket_path: PathBuf, data_dir: PathBuf) -> Result<()> {
 }
 
 /// Tools the worker hosts. Strictly "world" tools that touch the
-/// filesystem or spawn subprocesses; organ tools (lifecycle, deep_recall,
-/// user_message) stay in core. Returns the generic registry plus a
+/// filesystem or spawn subprocesses; organ tools (lifecycle, deep_recall)
+/// stay in core. Returns the generic registry plus a
 /// direct `Arc<PythonTool>` for the SpawnPython handler — there's no
 /// downcast on `Arc<dyn Tool>` and python's `execute_managed` needs the
 /// concrete type to thread the `JobId` through to the per-job log

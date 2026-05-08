@@ -89,19 +89,29 @@ pub struct PendingEpisode {
 /// One projection of a recent trace event into the planner's live conversation
 /// view. Rendered as a chat turn (user / assistant / tool) by
 /// `render_as_chat`. The ring holds these in order, oldest to newest, capped
-/// by `Tunables::recent_trace_cap`. Older items drop out of the prompt
+/// by `shed_to_fit_chat` at request build time. Older / lower-salience
+/// items drop out of the prompt
 /// entirely — Naomi has to use `deep_recall` to bring them back. Cleared
 /// on nap.
+/// Per-item amygdala Δ recorded against a `TracedItem` at push time.
+/// Drives salience-tiered eviction in `recent_trace`: items whose
+/// consumption swung the amygdala the most hold their slot longer than
+/// boring ones. `None` until the cycle's relevant readout lands and
+/// back-attaches it (mirrors the existing `attach_observation_deltas`
+/// pattern for `SensorObs`).
 #[derive(Clone, Debug)]
 pub enum TracedItem {
     /// A chat-channel observation from the user. Rendered as a `user`
-    /// chat turn carrying the text body.
-    UserMessage { text: String },
+    /// chat turn carrying the text body. `delta` carries the per-obs
+    /// Δ for the chat observation, attached the same cycle.
+    UserMessage {
+        text: String,
+        delta: Option<AmygdalaSignal>,
+    },
     /// A non-chat sensor observation (clock heartbeat, ipc message,
     /// process status, retrieval result the cycle injected, etc).
     /// Rendered inline in the next user turn alongside other obs from
-    /// the same tick. `delta` is the per-obs amygdala Δ if it was
-    /// computed.
+    /// the same tick. `delta` is the per-obs amygdala Δ.
     SensorObs {
         channel: String,
         raw: Value,
@@ -109,27 +119,64 @@ pub enum TracedItem {
     },
     /// A planner emission: assistant content + the tool_calls that
     /// turn issued (zero or more). Rendered as one `assistant` chat
-    /// turn with native `tool_calls`.
+    /// turn with native `tool_calls`. `delta` is the candidate-readout
+    /// Δ (`candidate − input`) — how much the planner's emission moved
+    /// the amygdala beyond the bundle that triggered it.
     AssistantTurn {
         content: String,
         tool_calls: Vec<TracedToolCall>,
+        delta: Option<AmygdalaSignal>,
     },
     /// An executor result settled this turn (sync or async). Rendered as
-    /// a `tool` chat turn keyed by `call_id`. `output` is JSON; `error`
-    /// is set when the call failed.
+    /// a `tool` chat turn keyed by `call_id`. `delta` is the outcome-
+    /// readout Δ (`outcome − candidate`) — how much the result moved
+    /// the amygdala from the state it was in when the plan committed.
     ToolResult {
         call_id: String,
         tool: String,
         output: Value,
         error: Option<ErrorInfo>,
+        delta: Option<AmygdalaSignal>,
     },
     /// A hippocampus retrieval the cycle issued. Rendered as a leading
     /// `user` turn ("# recalled context") on the next emission, so the
     /// planner sees what got pulled from memory before deciding.
+    /// `delta` is the post-retrieval Δ if the cycle measured it.
     HippoRecall {
         query: String,
         hits: Vec<HippoRecallHit>,
+        delta: Option<AmygdalaSignal>,
     },
+}
+
+impl TracedItem {
+    /// Salience for eviction: `|Δvalence|` if the cycle attached a
+    /// readout, else 0. Returning 0 means the item falls back to pure
+    /// recency under the salience-tiered formula — appropriate for
+    /// items pushed before their readout is available, which only
+    /// matters during the brief in-cycle window before back-attach.
+    pub fn abs_valence(&self) -> f32 {
+        let d = match self {
+            TracedItem::UserMessage { delta, .. } => delta.as_ref(),
+            TracedItem::SensorObs { delta, .. } => delta.as_ref(),
+            TracedItem::AssistantTurn { delta, .. } => delta.as_ref(),
+            TracedItem::ToolResult { delta, .. } => delta.as_ref(),
+            TracedItem::HippoRecall { delta, .. } => delta.as_ref(),
+        };
+        d.map(|s| s.valence.abs()).unwrap_or(0.0)
+    }
+
+    /// Mutable handle to the item's optional Δ slot. Used by the
+    /// cycle's back-attach helpers when a relevant readout lands.
+    pub fn delta_mut(&mut self) -> &mut Option<AmygdalaSignal> {
+        match self {
+            TracedItem::UserMessage { delta, .. } => delta,
+            TracedItem::SensorObs { delta, .. } => delta,
+            TracedItem::AssistantTurn { delta, .. } => delta,
+            TracedItem::ToolResult { delta, .. } => delta,
+            TracedItem::HippoRecall { delta, .. } => delta,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -172,8 +219,9 @@ pub struct WorkingMemory {
     pub step_states: Vec<StepState>,
     /// Salience-tiered ring of recently-finalized Episodes. Replaces the
     /// older `recent_outcomes: VecDeque<String>`. Eviction minimizes
-    /// `abs_valence - β · 1/(1 + tick_age)` so high-salience entries hold
-    /// their slot.
+    /// `abs_valence + β · 1/(1 + tick_age)`: high-salience entries hold
+    /// their slot, and among ties the *older* entry drops first because
+    /// `1/(1+tick_age)` is larger for newer items, biasing the score up.
     pub recent_episodes: VecDeque<RecentEpisode>,
     pub retrieved: Vec<RetrievedSlot>,
     pub conversation: Conversation,
@@ -200,11 +248,11 @@ pub struct WorkingMemory {
     pub cycles_seen: u32,
     /// Tier-1 ring of recent trace events projected as chat turns. The
     /// renderer walks this oldest-to-newest each cycle and emits the
-    /// corresponding `ChatMessage`s. Cap is `recent_trace_cap`; eviction
-    /// is FIFO for now (salience-tiered eviction lands when per-call
-    /// |Δvalence| is wired in). Cleared on nap.
+    /// corresponding `ChatMessage`s. Unbounded at push time; trimmed
+    /// at request-build time by `shed_to_fit_chat` using salience-
+    /// weighted eviction (`abs_valence + β · 1/(1 + age)`). Cleared on
+    /// nap.
     pub recent_trace: VecDeque<TracedItem>,
-    pub recent_trace_cap: usize,
     /// Native tool_call_ids for the steps of `active_plan`, indexed
     /// parallel to `Plan.steps`. Set by the cycle right after
     /// `apply_plan_commit`; used to key `ToolResult` ring entries back to
@@ -234,7 +282,6 @@ impl Default for WorkingMemory {
             last_input_signal: None,
             cycles_seen: 0,
             recent_trace: VecDeque::with_capacity(32),
-            recent_trace_cap: 32,
             active_call_ids: Vec::new(),
         }
     }
@@ -249,13 +296,17 @@ impl WorkingMemory {
         self.current_observation_deltas.clear();
     }
 
-    /// Install the per-obs Δ vector for this tick. The cycle calls this
-    /// after taking the bundle's anchor + per-obs after-readouts. Length
-    /// must match `current_observations`; mismatched lengths leave the
+    /// Install the per-obs Δ vector for this tick AND attach each Δ to
+    /// the matching `TracedItem` (UserMessage / SensorObs) at the tail
+    /// of `recent_trace`. The cycle calls this once after taking the
+    /// bundle's anchor + per-obs after-readouts; the attach is what
+    /// makes the Δs available to salience-tiered eviction. Length must
+    /// match `current_observations`; mismatched lengths leave the
     /// vector empty (rendering simply omits the Δ columns).
     pub fn set_observation_deltas(&mut self, deltas: Vec<AmygdalaSignal>) {
         if deltas.len() == self.current_observations.len() {
             self.current_observation_deltas = deltas;
+            self.attach_observation_deltas();
         } else {
             self.current_observation_deltas.clear();
         }
@@ -283,6 +334,7 @@ impl WorkingMemory {
                 if let Some(text) = obs.raw.get("text").and_then(|v| v.as_str()) {
                     self.push_traced(TracedItem::UserMessage {
                         text: text.to_string(),
+                        delta: None,
                     });
                 }
             }
@@ -351,7 +403,8 @@ impl WorkingMemory {
 
     /// Push a finalized Episode summary into `recent_episodes` with its
     /// salience tag. Ages all existing entries by one tick, then evicts
-    /// to cap by minimizing `abs_valence - β · 1/(1 + tick_age)`.
+    /// to cap by minimizing `abs_valence + β · 1/(1 + tick_age)` —
+    /// salience dominates; among ties, the older entry drops first.
     pub fn record_episode(&mut self, summary: String, abs_valence: f32) {
         for e in self.recent_episodes.iter_mut() {
             e.tick_age = e.tick_age.saturating_add(1);
@@ -368,8 +421,8 @@ impl WorkingMemory {
                 .iter()
                 .enumerate()
                 .min_by(|(_, a), (_, b)| {
-                    let sa = a.abs_valence - beta * (1.0 / (1.0 + a.tick_age as f32));
-                    let sb = b.abs_valence - beta * (1.0 / (1.0 + b.tick_age as f32));
+                    let sa = a.abs_valence + beta * (1.0 / (1.0 + a.tick_age as f32));
+                    let sb = b.abs_valence + beta * (1.0 / (1.0 + b.tick_age as f32));
                     sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
                 })
                 .unwrap();
@@ -408,28 +461,33 @@ impl WorkingMemory {
         self.record_episode(text, 0.0);
     }
 
-    /// Append a `TracedItem` to the live conversation ring, evicting from the
-    /// front if at cap. The renderer walks oldest-to-newest each cycle.
+    /// Append a `TracedItem` to the live conversation ring. No
+    /// push-time cap: WM growth is bounded at request-build time by
+    /// `shed_to_fit_chat`, which evicts lowest-salience items until
+    /// the rendered prompt fits the byte budget. Push-time count caps
+    /// would drop items based on an arbitrary number rather than
+    /// actual context cost, so the byte-aware shed at construction is
+    /// the single source of truth for eviction.
     pub fn push_traced(&mut self, item: TracedItem) {
         self.recent_trace.push_back(item);
-        while self.recent_trace.len() > self.recent_trace_cap {
-            self.recent_trace.pop_front();
-        }
     }
 
     /// Convenience: record what the planner just emitted (assistant text +
     /// any tool_calls it issued). Called by the cycle right after a planner
-    /// proposal lands.
+    /// proposal lands. Δ is attached separately by
+    /// `attach_latest_assistant_delta` once the candidate readout lands.
     pub fn push_assistant_turn(&mut self, content: String, tool_calls: Vec<TracedToolCall>) {
         self.push_traced(TracedItem::AssistantTurn {
             content,
             tool_calls,
+            delta: None,
         });
     }
 
     /// Convenience: record an executor result that just settled. `call_id`
     /// is the tool_call id the planner emitted (round-trips into the `tool`
-    /// chat turn).
+    /// chat turn). Δ is attached separately by `attach_latest_tool_result_delta`
+    /// once the outcome readout lands.
     pub fn push_tool_result(
         &mut self,
         call_id: String,
@@ -442,6 +500,7 @@ impl WorkingMemory {
             tool,
             output,
             error,
+            delta: None,
         });
     }
 
@@ -449,45 +508,179 @@ impl WorkingMemory {
     /// are cached as one ring entry so the renderer can surface them as a
     /// "# recalled context" preface to the next emission.
     pub fn push_hippo_recall(&mut self, query: String, hits: Vec<HippoRecallHit>) {
-        self.push_traced(TracedItem::HippoRecall { query, hits });
+        self.push_traced(TracedItem::HippoRecall {
+            query,
+            hits,
+            delta: None,
+        });
     }
 
-    /// Attach the per-obs amygdala Δ to the `SensorObs` items pushed for
-    /// this tick. Called by the cycle after taking the per-obs after-readouts.
-    /// Pairs deltas with non-chat observations in the same order they were
-    /// pushed by `apply_observation`. UserMessage items don't carry a Δ
-    /// (they're a whole turn, not a sensor reading).
+    /// Attach the per-obs amygdala Δ to the items pushed for this tick.
+    /// Walks the suffix of `recent_trace` that corresponds to the current
+    /// observation bundle and sets each `SensorObs.delta` /
+    /// `UserMessage.delta` from the matching position in
+    /// `current_observation_deltas`. Items without a matching Δ stay
+    /// unscored (salience 0) and fall back to recency for eviction.
     pub fn attach_observation_deltas(&mut self) {
         if self.current_observation_deltas.len() != self.current_observations.len() {
             return;
         }
-        let nonchat_deltas: Vec<AmygdalaSignal> = self
+        // `apply_observation` pushes one TracedItem per non-suppressed
+        // observation in the bundle, in order. process_status and
+        // tool_result observations are suppressed at push time (folded
+        // into other rendering paths), so we filter them out of the
+        // Δ-pairing too — anything else gets the per-obs Δ from the
+        // amygdala fan-out.
+        let pairs: Vec<AmygdalaSignal> = self
             .current_observations
             .iter()
             .zip(self.current_observation_deltas.iter())
-            .filter_map(|(o, d)| (o.channel != "chat").then(|| d.clone()))
+            .filter_map(|(o, d)| match o.channel.as_str() {
+                "process_status" | "tool_result" => None,
+                _ => Some(d.clone()),
+            })
             .collect();
-        if nonchat_deltas.is_empty() {
+        if pairs.is_empty() {
             return;
         }
-        // The tail of recent_trace holds this tick's pushes; the SensorObs
-        // entries (in order) align with `nonchat_deltas`. Find the suffix
-        // of length `nonchat_deltas.len()` that is SensorObs entries.
         let n = self.recent_trace.len();
-        let needed = nonchat_deltas.len();
+        let needed = pairs.len();
         if n < needed {
             return;
         }
         let start = n - needed;
         let mut di = 0;
         for slot in self.recent_trace.iter_mut().skip(start) {
-            if let TracedItem::SensorObs { delta, .. } = slot {
-                if let Some(d) = nonchat_deltas.get(di) {
-                    *delta = Some(d.clone());
-                }
-                di += 1;
+            // Only attach to item types `apply_observation` actually
+            // pushes for this bundle. Anything else (an AssistantTurn
+            // pushed mid-tick, etc) is left alone.
+            let is_obs_item = matches!(
+                slot,
+                TracedItem::SensorObs { .. } | TracedItem::UserMessage { .. }
+            );
+            if !is_obs_item {
+                continue;
+            }
+            if let Some(d) = pairs.get(di) {
+                *slot.delta_mut() = Some(d.clone());
+            }
+            di += 1;
+        }
+    }
+
+    /// Attach a Δ to the most recently pushed `AssistantTurn` in the
+    /// ring. Called by the cycle right after taking the candidate
+    /// readout that follows a planner emission. No-op if the most
+    /// recent item isn't an AssistantTurn (defensive — the cycle pushes
+    /// then immediately back-attaches with no other intervening pushes).
+    pub fn attach_latest_assistant_delta(&mut self, delta: AmygdalaSignal) {
+        for slot in self.recent_trace.iter_mut().rev() {
+            if matches!(slot, TracedItem::AssistantTurn { .. }) {
+                *slot.delta_mut() = Some(delta);
+                return;
             }
         }
+    }
+
+    /// Attach a Δ to the most recently pushed `ToolResult` in the ring.
+    /// Called by the cycle right after taking the outcome readout that
+    /// closes the CBT loop for an executed step.
+    pub fn attach_latest_tool_result_delta(&mut self, delta: AmygdalaSignal) {
+        for slot in self.recent_trace.iter_mut().rev() {
+            if matches!(slot, TracedItem::ToolResult { .. }) {
+                *slot.delta_mut() = Some(delta);
+                return;
+            }
+        }
+    }
+
+    /// Approximate character cost of rendering this WM as chat for the
+    /// planner. Sums content + tool_call argument bodies across every
+    /// `recent_trace` item plus the per-message framing the renderer
+    /// emits (role tags, separators). Cheap enough to call inside the
+    /// shed-to-fit loop. Conservative on the high side — it overcounts
+    /// rather than under, so the hard guard never gets surprised by a
+    /// late under-estimate.
+    pub fn rendered_chat_chars(&self) -> usize {
+        // Coarse per-item bound: pessimistic but cheap. Rendering does
+        // some coalescing (multiple user-side items become one user
+        // message) but coalescing only *reduces* total chars, so the
+        // raw walk is a safe upper bound.
+        const PER_ITEM_FRAMING: usize = 32;
+        let mut chars = 0;
+        for item in &self.recent_trace {
+            chars += PER_ITEM_FRAMING;
+            match item {
+                TracedItem::UserMessage { text, .. } => chars += text.len(),
+                TracedItem::SensorObs { channel, raw, .. } => {
+                    chars += channel.len() + raw.to_string().len();
+                }
+                TracedItem::AssistantTurn {
+                    content,
+                    tool_calls,
+                    ..
+                } => {
+                    chars += content.len();
+                    for tc in tool_calls {
+                        chars += tc.name.len() + tc.arguments.len() + 8;
+                    }
+                }
+                TracedItem::ToolResult {
+                    output,
+                    error,
+                    tool,
+                    ..
+                } => {
+                    chars += tool.len();
+                    chars += match error {
+                        Some(e) => e.kind.len() + e.message.len() + 16,
+                        None => output.to_string().len(),
+                    };
+                }
+                TracedItem::HippoRecall { query, hits, .. } => {
+                    chars += query.len();
+                    for h in hits {
+                        chars += h.summary.len() + 32;
+                    }
+                }
+            }
+        }
+        chars
+    }
+
+    /// Drop items from `recent_trace` until `rendered_chat_chars() ≤
+    /// target_chars` or the ring is empty. Eviction uses the same
+    /// salience-tiered formula as `push_traced` — the *least* important
+    /// item leaves first regardless of position. Called by the cycle
+    /// at request-build time as a hard guard against context overflow.
+    /// Returns the number of items shed.
+    ///
+    /// Soft signals (`context_pressure` on the bus) and the per-item
+    /// salience policy do most of the work; this is the last-line
+    /// mechanical backstop that fires when a single huge tool result
+    /// (or a fast burst that clears the cap mid-tick) would otherwise
+    /// push the next request past `n_ctx`.
+    pub fn shed_to_fit_chat(&mut self, target_chars: usize) -> usize {
+        let mut shed = 0;
+        while self.rendered_chat_chars() > target_chars && !self.recent_trace.is_empty() {
+            let beta = self.salience_eviction_beta;
+            let n = self.recent_trace.len();
+            let (idx, _) = self
+                .recent_trace
+                .iter()
+                .enumerate()
+                .min_by(|(ia, a), (ib, b)| {
+                    let aa = (n - 1 - ia) as f32;
+                    let ab = (n - 1 - ib) as f32;
+                    let sa = a.abs_valence() + beta * (1.0 / (1.0 + aa));
+                    let sb = b.abs_valence() + beta * (1.0 / (1.0 + ab));
+                    sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .unwrap();
+            self.recent_trace.remove(idx);
+            shed += 1;
+        }
+        shed
     }
 
     pub fn plan_exhausted(&self) -> bool {
@@ -614,7 +807,7 @@ impl WorkingMemory {
 
         for item in &self.recent_trace {
             match item {
-                TracedItem::UserMessage { text } => {
+                TracedItem::UserMessage { text, .. } => {
                     if !pending_user.is_empty() {
                         pending_user.push('\n');
                     }
@@ -627,7 +820,7 @@ impl WorkingMemory {
                     }
                     pending_user.push_str(&format_sensor_obs(channel, raw, delta.as_ref()));
                 }
-                TracedItem::HippoRecall { query, hits } => {
+                TracedItem::HippoRecall { query, hits, .. } => {
                     if !pending_user.is_empty() {
                         pending_user.push('\n');
                     }
@@ -636,6 +829,7 @@ impl WorkingMemory {
                 TracedItem::AssistantTurn {
                     content,
                     tool_calls,
+                    ..
                 } => {
                     flush_user(&mut pending_user, &mut messages);
                     let calls: Vec<ToolCall> = tool_calls
@@ -669,6 +863,7 @@ impl WorkingMemory {
                     tool: _,
                     output,
                     error,
+                    ..
                 } => {
                     let body = match error {
                         Some(e) => format!("error[{}]: {}", e.kind, e.message),
@@ -817,6 +1012,7 @@ mod tests {
         let mut wm = WorkingMemory::default();
         wm.push_traced(TracedItem::UserMessage {
             text: "hello".into(),
+            delta: None,
         });
         wm.push_traced(TracedItem::SensorObs {
             channel: "clock".into(),
@@ -835,20 +1031,23 @@ mod tests {
         let mut wm = WorkingMemory::default();
         wm.push_traced(TracedItem::UserMessage {
             text: "do a thing".into(),
+            delta: None,
         });
         wm.push_traced(TracedItem::AssistantTurn {
             content: "I'll do the thing".into(),
             tool_calls: vec![TracedToolCall {
                 id: "call_1".into(),
-                name: "user_message".into(),
-                arguments: r#"{"text":"ok","reason":"acknowledge"}"#.into(),
+                name: "deep_recall".into(),
+                arguments: r#"{"query":"thing","reason":"look it up"}"#.into(),
             }],
+            delta: None,
         });
         wm.push_traced(TracedItem::ToolResult {
             call_id: "call_1".into(),
-            tool: "user_message".into(),
+            tool: "deep_recall".into(),
             output: json!({"delivered": true}),
             error: None,
+            delta: None,
         });
         let messages = wm.render_as_chat();
         assert_eq!(messages.len(), 3);
@@ -871,6 +1070,7 @@ mod tests {
                 name: "boom".into(),
                 arguments: "{}".into(),
             }],
+            delta: None,
         });
         wm.push_traced(TracedItem::ToolResult {
             call_id: "call_1".into(),
@@ -880,6 +1080,7 @@ mod tests {
                 kind: "fail".into(),
                 message: "kaboom".into(),
             }),
+            delta: None,
         });
         let messages = wm.render_as_chat();
         assert_eq!(messages.len(), 2);
@@ -889,21 +1090,128 @@ mod tests {
     }
 
     #[test]
-    fn ring_evicts_at_cap() {
+    fn push_traced_does_not_evict_at_push_time() {
+        // Eviction is purely byte-driven at request build time; pushes
+        // never drop items, regardless of count.
         let mut wm = WorkingMemory::default();
-        wm.recent_trace_cap = 2;
-        for i in 0..5 {
+        for i in 0..50 {
             wm.push_traced(TracedItem::UserMessage {
                 text: format!("m{i}"),
+                delta: None,
             });
         }
-        assert_eq!(wm.recent_trace.len(), 2);
-        let messages = wm.render_as_chat();
-        assert_eq!(messages.len(), 1);
-        // Only the two most recent messages should appear.
-        assert!(messages[0].content.contains("m3"));
-        assert!(messages[0].content.contains("m4"));
-        assert!(!messages[0].content.contains("m0"));
+        assert_eq!(wm.recent_trace.len(), 50);
+    }
+
+    #[test]
+    fn shed_to_fit_keeps_high_delta_over_old_zero_delta() {
+        // A high-Δ entry pushed *first* should survive a flood of
+        // low-Δ follow-ups when shedding to a target that forces drops.
+        let mut wm = WorkingMemory::default();
+        wm.push_traced(TracedItem::UserMessage {
+            text: "salient".into(),
+            delta: Some(AmygdalaSignal {
+                valence: 0.9,
+                arousal: 0.9,
+                novelty: 0.0,
+                interrupt_strength: 0.0,
+            }),
+        });
+        for i in 0..5 {
+            wm.push_traced(TracedItem::SensorObs {
+                channel: "clock".into(),
+                raw: serde_json::json!({"uptime_s": i}),
+                delta: None,
+            });
+        }
+        // Force shedding by setting a tight target.
+        wm.shed_to_fit_chat(120);
+        let texts: Vec<&str> = wm
+            .recent_trace
+            .iter()
+            .map(|item| match item {
+                TracedItem::UserMessage { text, .. } => text.as_str(),
+                TracedItem::SensorObs { channel, .. } => channel.as_str(),
+                _ => "?",
+            })
+            .collect();
+        assert!(
+            texts.contains(&"salient"),
+            "high-Δ user msg should hold its slot: {texts:?}",
+        );
+    }
+
+    #[test]
+    fn shed_to_fit_drops_lowest_salience_first() {
+        // High-Δ tiny item + several low-Δ huge items. Shedding to a
+        // small target should drop the huge ones first; the small
+        // high-Δ entry must survive even though it's the oldest.
+        let mut wm = WorkingMemory::default();
+        wm.push_traced(TracedItem::UserMessage {
+            text: "small but salient".into(),
+            delta: Some(AmygdalaSignal {
+                valence: 0.95,
+                arousal: 0.95,
+                novelty: 0.0,
+                interrupt_strength: 0.0,
+            }),
+        });
+        for i in 0..5 {
+            wm.push_traced(TracedItem::ToolResult {
+                call_id: format!("c{i}"),
+                tool: "read_doc_chunk".into(),
+                output: serde_json::Value::String("X".repeat(2000)),
+                error: None,
+                delta: None,
+            });
+        }
+        let before = wm.rendered_chat_chars();
+        let shed = wm.shed_to_fit_chat(1500);
+        assert!(shed > 0, "should have shed something; before={before}");
+        assert!(wm.rendered_chat_chars() <= 1500, "should fit target after shed");
+        let kept_salient = wm.recent_trace.iter().any(|i| matches!(
+            i,
+            TracedItem::UserMessage { text, .. } if text == "small but salient"
+        ));
+        assert!(kept_salient, "high-Δ item should survive shed-to-fit");
+    }
+
+    #[test]
+    fn shed_to_fit_noop_when_under_budget() {
+        let mut wm = WorkingMemory::default();
+        wm.push_traced(TracedItem::UserMessage {
+            text: "hi".into(),
+            delta: None,
+        });
+        let shed = wm.shed_to_fit_chat(10_000);
+        assert_eq!(shed, 0);
+        assert_eq!(wm.recent_trace.len(), 1);
+    }
+
+    #[test]
+    fn shed_to_fit_drops_oldest_zero_delta_first() {
+        // All items zero-Δ: salience formula reduces to recency, so
+        // oldest leaves first when shedding to fit.
+        let mut wm = WorkingMemory::default();
+        for i in 0..4 {
+            wm.push_traced(TracedItem::SensorObs {
+                channel: format!("c{i}"),
+                raw: serde_json::json!({}),
+                delta: None,
+            });
+        }
+        // Each empty SensorObs renders to ~36 chars (per-item framing
+        // + channel name + "{}"). Target ~80 keeps two.
+        wm.shed_to_fit_chat(80);
+        let channels: Vec<String> = wm
+            .recent_trace
+            .iter()
+            .filter_map(|i| match i {
+                TracedItem::SensorObs { channel, .. } => Some(channel.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(channels, vec!["c2".to_string(), "c3".to_string()]);
     }
 
     #[test]
@@ -911,6 +1219,7 @@ mod tests {
         let mut wm = WorkingMemory::default();
         wm.push_traced(TracedItem::UserMessage {
             text: "hi".into(),
+            delta: None,
         });
         wm.nap_clear();
         assert!(wm.recent_trace.is_empty());
@@ -929,8 +1238,8 @@ mod tests {
                 },
                 Step {
                     action: Action {
-                        tool_name: "user_message".into(),
-                        args: json!({"text": "hi"}),
+                        tool_name: "deep_recall".into(),
+                        args: json!({"query": "hi"}),
                     },
                     reason: "second".into(),
                 },
@@ -1055,5 +1364,23 @@ mod tests {
         // hot's abs_valence dominates.
         let kept: Vec<&str> = wm.recent_episodes.iter().map(|e| e.summary.as_str()).collect();
         assert!(kept.contains(&"hot"), "high-valence kept: {kept:?}");
+    }
+
+    #[test]
+    fn salience_eviction_drops_oldest_among_tied_valence() {
+        // All entries have the same abs_valence: salience can't break
+        // the tie, so the recency term must — older drops first.
+        let mut wm = WorkingMemory::default();
+        wm.recent_episodes_cap = 3;
+        wm.record_episode("e0".into(), 0.5);
+        wm.record_episode("e1".into(), 0.5);
+        wm.record_episode("e2".into(), 0.5);
+        wm.record_episode("e3".into(), 0.5);
+        let kept: Vec<&str> = wm.recent_episodes.iter().map(|e| e.summary.as_str()).collect();
+        assert!(
+            !kept.contains(&"e0"),
+            "oldest tied entry should drop first, kept: {kept:?}",
+        );
+        assert!(kept.contains(&"e3"), "newest tied entry should stay: {kept:?}");
     }
 }

@@ -55,12 +55,13 @@ pub struct Tunables {
     /// Cap on planner retries within one cycle.
     pub planner_retry_cap: u32,
     /// Max output tokens per planner proposal. Must be large enough to
-    /// hold Qwen3's `<think>...</think>` chain-of-thought plus every
-    /// `<tool_call>{...}</tool_call>` block the planner intends to emit
-    /// in one turn — running out mid-emission produces a truncated,
-    /// unparseable proposal. The 1024 default of `SamplingConfig` is too
-    /// small for the wake planner; reflection already uses 4096 and
-    /// that's the right baseline here too.
+    /// hold Qwen3-Thinking's full `<think>...</think>` chain-of-thought
+    /// plus every `<tool_call>{...}</tool_call>` block the planner
+    /// intends to emit in one turn — running out mid-emission produces
+    /// a truncated, unparseable proposal (no tool call, no closed think
+    /// tag, the cycle treats it as Idle and the same problem repeats on
+    /// the next heartbeat). On a debugging session Qwen3-Thinking can
+    /// easily push past 4K tokens of reasoning before it acts.
     pub planner_max_tokens: u32,
     /// Top-K for baseline hippocampus retrieval per cycle.
     pub retrieval_top_k: usize,
@@ -87,13 +88,29 @@ pub struct Tunables {
     /// WM size: `pressure = chars/4 / budget`, clamped to `[0, 1]`. Set
     /// to the planner server's `n_ctx` (or a bit smaller, to leave room
     /// for output). Default 6000 ≈ 24KB of WM ≈ comfortable inside an
-    /// 8K-context server.
+    /// 8K-context server. *Soft* signal — surfaces to the planner so it
+    /// can choose to nap; does NOT block emission. The hard guard lives
+    /// in `context_token_hard_cap` below.
+    /// Retained for trace schema backwards compat — the cycle no
+    /// longer derives a `context_pressure` signal from it. Context
+    /// management is purely byte-driven via `context_token_hard_cap`
+    /// and `shed_to_fit_chat`.
+    #[deprecated(note = "no longer used; see context_token_hard_cap")]
     pub context_token_budget: u32,
-    /// Cap on the Tier-1 trace ring rendered to the planner as the live
-    /// conversation. Items past the cap drop out of the prompt entirely
-    /// — Naomi has to use `deep_recall` to bring them back. Short by
-    /// design: the bet is small live context + fast recall over giant
-    /// rolling history. Cleared on nap.
+    /// Hard cap on input tokens for a planner request: at request build
+    /// time the cycle sheds items from `recent_trace` (lowest-salience
+    /// first) until projected `chars/4 ≤ hard_cap`. Set this to
+    /// `n_ctx − planner_max_tokens − headroom` so generation always has
+    /// room. Default 11000 leaves ~4096 for output and ~1300 of slack
+    /// inside a 16384-token planner. Pure mechanical guard — exists so
+    /// a single huge tool result can't push a single cycle past `n_ctx`
+    /// regardless of what the salience policy decided to keep.
+    pub context_token_hard_cap: u32,
+    /// Retained for backwards compat with on-disk configs; no longer
+    /// honored. Tier-1 ring is unbounded at push time and trimmed at
+    /// request-build time by `shed_to_fit_chat` against
+    /// `context_token_hard_cap`.
+    #[deprecated(note = "no longer used; see context_token_hard_cap")]
     pub recent_trace_cap: usize,
     /// Sleep replay sampler: primary episodes per reflection batch.
     pub batch_size_primary: usize,
@@ -190,6 +207,7 @@ pub struct Tunables {
 }
 
 impl Default for Tunables {
+    #[allow(deprecated)]
     fn default() -> Self {
         Self {
             interrupt_threshold: 0.6,
@@ -201,6 +219,7 @@ impl Default for Tunables {
             idle_poll_interval_ms: 50,
             clock_interval_ms: 30_000,
             context_token_budget: 6000,
+            context_token_hard_cap: 11000,
             recent_trace_cap: 32,
             batch_size_primary: 1,
             batch_size_context: 3,

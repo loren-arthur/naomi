@@ -1,8 +1,9 @@
 //! Tool registry and dispatch.
 //!
 //! `Tool` is the per-tool trait; the registry routes a tool name to its
-//! implementation. v1 ships only `user_message` so the loop is end-to-end
-//! runnable without sandboxing decisions; bash / file ops follow.
+//! implementation. Free-text speech is *not* a tool — the cycle pulls
+//! anything outside `<think>` and `<tool_call>` blocks straight off the
+//! planner emission and routes it through `cycle::SpeechSink`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -11,7 +12,6 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
-use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use naomi_inference::{ToolDef, ToolFunctionDef};
@@ -225,76 +225,6 @@ impl ToolRegistry {
 impl Default for ToolRegistry {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-/// Reference impl: send a message back to the user. Stores the most recent
-/// message in a shared slot so the test harness can read it. Production
-/// builds wire this to whatever UI surface the user is using.
-pub struct UserMessageTool {
-    pub last_message: Arc<Mutex<Option<String>>>,
-    silent: bool,
-}
-
-impl UserMessageTool {
-    /// Stdin/stdout chat mode: the tool prints `naomi: <text>` to stdout
-    /// because that's the only surface the user sees.
-    pub fn new() -> Self {
-        Self {
-            last_message: Arc::new(Mutex::new(None)),
-            silent: false,
-        }
-    }
-
-    /// Daemon / IPC mode: the TUI client renders chat from the trace
-    /// event stream, so stdout printing is just noise.
-    pub fn silent() -> Self {
-        Self {
-            last_message: Arc::new(Mutex::new(None)),
-            silent: true,
-        }
-    }
-}
-
-impl Default for UserMessageTool {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[async_trait]
-impl Tool for UserMessageTool {
-    fn name(&self) -> &str {
-        "user_message"
-    }
-    fn description(&self) -> &str {
-        "Send a message to the user. The text is the message body."
-    }
-    fn args_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "text": { "type": "string" }
-            },
-            "required": ["text"]
-        })
-    }
-    async fn execute(&self, args: Value) -> Result<Value, ToolError> {
-        let text = args.get("text").and_then(|v| v.as_str()).ok_or_else(|| {
-            ToolError::InvalidArgs {
-                tool: "user_message".into(),
-                message: "missing string field 'text'".into(),
-            }
-        })?;
-        *self.last_message.lock().await = Some(text.to_string());
-        if !self.silent {
-            // Stdin/stdout chat: stdout (not the tracing sink, which
-            // goes to stderr) so the line shows up cleanly and survives
-            // `2>/dev/null` log suppression. In daemon mode this is
-            // disabled — clients render from the trace event stream.
-            println!("\nnaomi: {text}\n");
-        }
-        Ok(json!({ "delivered": true }))
     }
 }
 

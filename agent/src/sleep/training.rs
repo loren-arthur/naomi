@@ -34,6 +34,7 @@ use tokio::process::Command;
 use tracing::{info, warn};
 
 use crate::sleep::reflection::ReflectionStats;
+use crate::supervisor::Supervisor;
 
 #[derive(Debug, Error)]
 pub enum TrainingError {
@@ -240,6 +241,7 @@ pub async fn run(
     thread_id: Option<ThreadId>,
     reflection: &ReflectionStats,
     cfg: &TrainingConfig,
+    supervisor: Option<&mut Supervisor>,
 ) -> Result<TrainingStats, TrainingError> {
     let mut stats = TrainingStats::default();
     if matches!(cfg.mode, TrainingMode::Disabled) {
@@ -256,8 +258,41 @@ pub async fn run(
     let planner_eligible = reflection.preferences >= cfg.planner_dpo_min_pairs;
     let amygdala_eligible = reflection.outcome_labels >= cfg.amygdala_min_labels;
 
+    // Reborrow the supervisor through the planner_dpo and amygdala_heads
+    // phases. Each phase needs `&mut` for its own pause/resume calls.
+    let mut supervisor = supervisor;
+
     if planner_eligible {
+        // planner_dpo (Unsloth NF4 QLoRA on Qwen3-14B) saturates the 4090
+        // 16 GB; the amygdala's ~2 GB resident state must be evicted for
+        // training to fit. Stop it before invoking the trainer; restart
+        // unconditionally afterwards (even on trainer failure) so the
+        // amygdala_heads phase below — and any subsequent wake — has a
+        // live service to talk to.
+        let amygdala_paused = if matches!(cfg.mode, TrainingMode::Subprocess { .. }) {
+            if let Some(sup) = supervisor.as_deref_mut() {
+                if let Err(e) = sup.pause_amygdala().await {
+                    warn!(error = %e, "supervisor: failed to pause amygdala for planner_dpo");
+                    false
+                } else {
+                    true
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
         let after = run_one(cfg, "planner_dpo", data_dir, naomi_id, cycle_id, &pctx).await;
+
+        if amygdala_paused {
+            if let Some(sup) = supervisor.as_deref_mut() {
+                if let Err(e) = sup.resume_amygdala().await {
+                    warn!(error = %e, "supervisor: failed to resume amygdala after planner_dpo");
+                }
+            }
+        }
         let after_path = after.as_ref().map(|r| r.checkpoint_dir.clone());
         emit_training_run(trace, clock, cycle_id, thread_id, "planner_dpo", &after_path).await?;
         stats.jobs_dispatched += 1;

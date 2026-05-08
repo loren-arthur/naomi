@@ -219,7 +219,15 @@ fn translate(
         }
         Payload::PlannerProposal(p) => {
             if !p.reasoning_text.is_empty() {
-                state.ingest_thinking(p.reasoning_text);
+                state.ingest_thinking(p.reasoning_text.clone());
+            }
+            // Anything outside `<think>` and `<tool_call>` blocks in the
+            // raw emission is what Naomi said to the user. The cycle
+            // handles WM-side bookkeeping; here we just surface it in
+            // the chat pane.
+            let speech = crate::cycle::extract_user_facing_text(&p.reasoning_text);
+            if !speech.is_empty() {
+                state.ingest_chat(format!("naomi: {speech}"));
             }
         }
         Payload::PlanCommit(commit) => {
@@ -230,15 +238,6 @@ fn translate(
         }
         Payload::ExecutorResult(result) => {
             let call = parent_id.and_then(|pid| pending_calls.remove(&pid));
-            // If `user_message` succeeded, surface naomi's reply in the
-            // chat pane using the call args (the result has no text).
-            if result.tool == "user_message" && result.error.is_none() {
-                if let Some(call) = &call {
-                    if let Some(text) = call.args.get("text").and_then(|v| v.as_str()) {
-                        state.ingest_chat(format!("naomi: {text}"));
-                    }
-                }
-            }
             state.ingest_executor(executor_entry_from(call.as_ref(), &result));
         }
         Payload::EpisodeWrite(ep) => {
@@ -364,7 +363,7 @@ mod tests {
     use super::*;
     use naomi_trace::{
         AmygdalaSignal, CycleId, ErrorInfo, Event, ExecutorCallKind, Mode, NeuromodSnapshot,
-        Observation, Payload, Sensitivity, event::Clock,
+        Observation, Payload, PlannerProposal, Sensitivity, event::Clock,
     };
     use serde_json::json;
 
@@ -451,32 +450,34 @@ mod tests {
     }
 
     #[test]
-    fn user_message_result_echoes_naomi_reply_to_chat() {
+    fn planner_proposal_speech_echoes_to_chat() {
         let mut state = UiState::default();
         let mut pending = HashMap::new();
-        let call_payload = Payload::ExecutorCall(ExecutorCall {
-            tool: "user_message".into(),
-            args: json!({"text": "hello back"}),
-            kind: ExecutorCallKind::External { step_index: 0 },
+        let payload = Payload::PlannerProposal(PlannerProposal {
+            iteration_n: 0,
+            candidates: Vec::new(),
+            reasoning_text: "<think>be friendly</think>\nhello back".into(),
         });
-        let call = ev(call_payload, None);
-        let call_id = call.event_id;
-        translate(call, &mut state, &mut pending);
-
-        let result_payload = Payload::ExecutorResult(ExecutorResult {
-            tool: "user_message".into(),
-            output: json!({"delivered": true}),
-            error: None,
-            latency_ms: 1,
-            job_id: None,
-        });
-        translate(ev(result_payload, Some(call_id)), &mut state, &mut pending);
+        translate(ev(payload, None), &mut state, &mut pending);
 
         assert!(
             state.chat.iter().any(|l| l.contains("naomi: hello back")),
             "chat: {:?}",
             state.chat
         );
+    }
+
+    #[test]
+    fn planner_proposal_with_only_think_does_not_speak() {
+        let mut state = UiState::default();
+        let mut pending = HashMap::new();
+        let payload = Payload::PlannerProposal(PlannerProposal {
+            iteration_n: 0,
+            candidates: Vec::new(),
+            reasoning_text: "<think>nothing to say</think>".into(),
+        });
+        translate(ev(payload, None), &mut state, &mut pending);
+        assert!(state.chat.is_empty(), "chat should be empty: {:?}", state.chat);
     }
 
     #[test]

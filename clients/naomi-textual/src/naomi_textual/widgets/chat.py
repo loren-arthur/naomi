@@ -31,29 +31,63 @@ class ChatPane(RichLog):
         super().__init__(wrap=True, markup=True, highlight=False, **kwargs)
         self._state = state
         self._seen = 0
+        # Fingerprint of pending/failed flags on lines rendered so far.
+        # Lets us detect in-place transitions (pending → confirmed, or
+        # pending → failed) and trigger a clear+replay.
+        self._flags: tuple[tuple[bool, bool], ...] = ()
         self.border_title = "chat"
 
     def on_mount(self) -> None:
         # Replay any chat we already have.
-        for line in self._state.chat:
-            self._render_chat(line)
-        self._seen = len(self._state.chat)
+        self._full_redraw()
         self._state.subscribe(self._on_event)
 
     def _on_event(self, ev: dict) -> None:
-        # Re-emit any chat lines added since the last tick.
-        n = len(self._state.chat)
-        if n <= self._seen:
+        chat = self._state.chat
+        n = len(chat)
+        flags = tuple((line.pending, line.failed) for line in chat)
+        # Any flag mutation on already-rendered lines forces a clear
+        # + replay since RichLog is append-only.
+        if n == self._seen and flags == self._flags:
             return
-        new_lines = list(self._state.chat)[self._seen :]
-        self._seen = n
-        for line in new_lines:
+        if (
+            n >= self._seen
+            and flags[: self._seen] == self._flags
+        ):
+            # Pure append — render only the new tail.
+            new_lines = list(chat)[self._seen :]
+            for line in new_lines:
+                self._render_chat(line)
+            self._seen = n
+            self._flags = flags
+            return
+        # In-place state changed (pending → confirmed/failed). Redraw.
+        self._full_redraw()
+
+    def _full_redraw(self) -> None:
+        self.clear()
+        chat = self._state.chat
+        for line in chat:
             self._render_chat(line)
+        self._seen = len(chat)
+        self._flags = tuple((line.pending, line.failed) for line in chat)
 
     def _render_chat(self, line: ChatLine) -> None:
         ts = line.ts.strftime("%H:%M:%S") if line.ts else "        "
         if line.who == "user":
-            self.write(f"[dim]{ts}[/dim] [bold cyan]you[/bold cyan]  {line.text}")
+            if line.failed:
+                marker = "[red]✗[/red]"
+                self.write(
+                    f"[dim]{ts}[/dim] [bold cyan]you[/bold cyan]  "
+                    f"{marker} [red]{line.text}[/red] [dim](send failed)[/dim]"
+                )
+            elif line.pending:
+                self.write(
+                    f"[dim]{ts}[/dim] [bold cyan]you[/bold cyan]  "
+                    f"[dim]{line.text} …[/dim]"
+                )
+            else:
+                self.write(f"[dim]{ts}[/dim] [bold cyan]you[/bold cyan]  {line.text}")
         else:
             self.write(f"[dim]{ts}[/dim] [bold green]naomi[/bold green] {line.text}")
 
