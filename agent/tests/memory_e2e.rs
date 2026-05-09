@@ -365,6 +365,9 @@ async fn consolidation_writes_event_and_updates_index() {
     let planner = ConsolidationPlanner;
     let embedder = HashEmbedder { dim };
     let amygdala = QuietAmygdala;
+    let corpus = Arc::new(TokioMutex::new(
+        naomi_corpus::Corpus::open(dir.join("corpus")).unwrap(),
+    ));
     let mut wm = WorkingMemory::default();
     let mut bus = NeuromodBus::default();
     let tools = ToolRegistry::new();
@@ -384,6 +387,7 @@ async fn consolidation_writes_event_and_updates_index() {
         hippo: &mut hippo,
         tools: &tools,
         jobs: &jobs,
+        corpus: &corpus,
         thread_id: Some(thread),
         adapter_id: None,
         sensors: &mut sensors,
@@ -521,6 +525,9 @@ async fn episode_boundary_progression() {
     // tool_calls the cycle dispatches via `parse_native_tool_calls`.
     let planner = StubPlanner::new();
     let embedder = HashEmbedder { dim: 8 };
+    let corpus = Arc::new(TokioMutex::new(
+        naomi_corpus::Corpus::open(dir.join("corpus")).unwrap(),
+    ));
     let mut wm = WorkingMemory::default();
     let mut bus = NeuromodBus::default();
     let mut hippo = InMemoryHippocampus::new(8);
@@ -545,6 +552,7 @@ async fn episode_boundary_progression() {
             hippo: &mut hippo,
             tools: &tools,
             jobs: &jobs,
+            corpus: &corpus,
             thread_id: None,
             adapter_id: None,
             tui_bus: None,

@@ -939,11 +939,11 @@ fn build_worker_registry(
         venv_python.to_path_buf(),
     ));
     let mut tools = ToolRegistry::new();
-    tools.register(Arc::new(crate::list_files::ListFilesTool));
-    tools.register(Arc::new(crate::read_file::ReadFileTool));
-    tools.register(Arc::new(crate::edit_file::EditFileTool));
-    tools.register(Arc::new(crate::write_file::WriteFileTool));
-    tools.register(Arc::new(crate::read_doc::ReadDocChunkTool));
+    tools.register(Arc::new(crate::list_files::ListFilesTool::new()));
+    tools.register(Arc::new(crate::read_file::ReadFileTool::new()));
+    tools.register(Arc::new(crate::edit_file::EditFileTool::new()));
+    tools.register(Arc::new(crate::write_file::WriteFileTool::new()));
+    tools.register(Arc::new(crate::read_doc::ReadDocChunkTool::new()));
     tools.register(Arc::new(crate::bash::BashTool::new(data_dir.to_path_buf())));
     tools.register(python.clone() as Arc<dyn Tool>);
     tools.register(Arc::new(crate::pip_install::PipInstallTool::new(

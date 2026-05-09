@@ -52,6 +52,74 @@ pub struct NaomiCfg {
     pub trainer: TrainerCfg,
     pub ui: UiCfg,
     pub worker: WorkerCfg,
+    pub paths: PathsCfg,
+    pub reads: ReadsCfg,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default)]
+pub struct PathsCfg {
+    /// Where naomi's read+write workspace lives — memories/ and inbox/
+    /// hang off this. Separate from `data_dir` (the loren-only state:
+    /// trace, SQLite, episodes, checkpoints, prompts) so the planner's
+    /// edit surface can be locked to this dir while traces stay outside
+    /// her writable scope. `~` is expanded against `$HOME`.
+    pub workspace: String,
+}
+
+impl Default for PathsCfg {
+    fn default() -> Self {
+        Self {
+            workspace: "~/naomi".to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ReadsCfg {
+    /// Additional roots the planner is allowed to read from beyond the
+    /// always-implicit workspace and data_dir. `~` is expanded against
+    /// `$HOME`. Pass 3 of the cap-std refactor will gate read_file /
+    /// list_files / read_doc_chunk against this list.
+    pub allow: Vec<String>,
+}
+
+impl Default for ReadsCfg {
+    fn default() -> Self {
+        Self {
+            allow: vec!["~/repo".into(), "~/3p".into()],
+        }
+    }
+}
+
+/// Expand a `~` prefix against `$HOME`. Leaves other paths unchanged.
+/// Returns the original string as a PathBuf if `$HOME` isn't set (very
+/// unusual on Unix; main.rs would have failed long before this anyway).
+pub fn expand_tilde(s: &str) -> PathBuf {
+    if let Some(rest) = s.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    if s == "~" {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home);
+        }
+    }
+    PathBuf::from(s)
+}
+
+impl PathsCfg {
+    pub fn resolved_workspace(&self) -> PathBuf {
+        expand_tilde(&self.workspace)
+    }
+}
+
+impl ReadsCfg {
+    pub fn resolved_allow(&self) -> Vec<PathBuf> {
+        self.allow.iter().map(|s| expand_tilde(s)).collect()
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -131,20 +199,34 @@ impl Default for UiCfg {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct WorkerCfg {
-    /// Unix user the tool worker subprocess runs as. When set, naomi
-    /// invokes `sudo -n -u <user>` to drop privileges before exec'ing
-    /// the worker; the kernel then enforces the trace/memory/weights
-    /// boundary against any filesystem call the worker makes (including
-    /// from `python` and `edit_file`). Requires a `NOPASSWD` sudoers
-    /// entry for the orchestrator user → `<user>`. Unset = same-user
-    /// spawn (no privilege drop).
+    /// Whether to spawn the tool worker subprocess at all. The worker
+    /// existed to host bash / python / pip_install / edit_file /
+    /// write_file / read_file / list_files behind a kernel-enforced FS
+    /// sandbox. The knowledge-engine tool surface registers all of these
+    /// in-process (path-scoped where it matters), so the worker is now
+    /// vestigial — defaults to `false`. Set true if you still want the
+    /// worker spawned (e.g. for legacy python tooling).
+    pub enabled: bool,
+    /// Unix user the tool worker subprocess runs as when spawned. When
+    /// set, naomi invokes `sudo -n -u <user>` to drop privileges before
+    /// exec'ing the worker. Requires a `NOPASSWD` sudoers entry. Unset =
+    /// same-user spawn. Has no effect when `enabled = false`.
     ///
     /// Overridable at runtime by the `NAOMI_WORKER_AS` environment
     /// variable, which takes precedence.
     pub run_as: Option<String>,
+}
+
+impl Default for WorkerCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            run_as: None,
+        }
+    }
 }
 
 impl NaomiCfg {

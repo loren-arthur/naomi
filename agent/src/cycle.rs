@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use tokio::sync::Mutex as TokioMutex;
 use tokio::sync::mpsc::UnboundedSender;
 
 use naomi_inference::{
@@ -28,7 +29,9 @@ use crate::job_registry::{JobRegistry, StepRef};
 use crate::neuromod::NeuromodBus;
 use crate::render::render_for_amygdala;
 use crate::tui::{AmygdalaEntry, ExecutorEntry, PlanSnapshot, TuiBus};
-use crate::working_memory::{Message, PendingEpisode, Role, TracedToolCall, WorkingMemory};
+use crate::working_memory::{
+    Message, PendingEpisode, RetrievedSlot, Role, TracedToolCall, WorkingMemory,
+};
 
 /// Where to deliver Naomi's speech (free-text outside `<think>` and
 /// `<tool_call>` blocks). The cycle pushes a `Role::Naomi` turn into
@@ -74,6 +77,8 @@ pub struct CycleCtx<'a, P: ?Sized, E: ?Sized, A: ?Sized, H> {
     /// the registry and the corresponding `ToolResultSensor` surfaces
     /// completions on later cycles.
     pub jobs: &'a Arc<JobRegistry>,
+    /// Knowledge-engine storage. See `PumpCtx::corpus`.
+    pub corpus: &'a Arc<TokioMutex<naomi_corpus::Corpus>>,
     pub thread_id: Option<ThreadId>,
     pub adapter_id: Option<AdapterId>,
     /// Optional sink for TUI debug-pane events. `None` outside `--tui`.
@@ -220,40 +225,105 @@ where
 
     let interrupt = input_signal.interrupt_strength > ctx.config.tunables.interrupt_threshold;
 
-    // 5. Branch — at most one planner call per cycle.
-    let plan_exhausted = ctx.wm.plan_exhausted();
-    let engage_planner = plan_exhausted || interrupt;
-    if engage_planner {
-        match engage_planner_loop(ctx, cycle_id, primary_event_id, interrupt, &input_signal).await? {
-            Some(proposal_id) => {
-                if let Some((step_idx, _)) = ctx.wm.next_step() {
-                    execute_step(
-                        ctx,
-                        cycle_id,
-                        proposal_id,
-                        step_idx as u32,
-                        primary_event_id,
-                        input_signal.clone(),
-                    )
-                    .await?;
+    // 5. Branch — engage planner, drain every Ready step, then re-engage
+    //    if the plan completed and produced no async pending and we
+    //    haven't hit the runaway cap. Re-engagement matters because sync
+    //    tools (read_file, write_file, link, ...) put their results in
+    //    WM but don't fire a fresh observation; without this loop the
+    //    planner would call read_file and then have no chance to react
+    //    until the user types something. Async tools take a different
+    //    path — completion arrives via tool_result observation on a
+    //    later cycle and naturally wakes the planner.
+    //
+    //    Cap (`MAX_PLANNER_REENGAGE`) bounds inference cost per cycle.
+    //    Each re-engage is one planner call (~10s on Qwen3-14B); 3 is
+    //    enough for "tool → react" patterns without runaway.
+    const MAX_PLANNER_REENGAGE: usize = 3;
+    let mut re_engages = 0usize;
+    let interrupt_first_pass = interrupt;
+    loop {
+        let plan_exhausted = ctx.wm.plan_exhausted();
+        let do_engage = if re_engages == 0 {
+            plan_exhausted || interrupt_first_pass
+        } else {
+            // Re-engage triggered because we drained the plan and want
+            // the planner to react to whatever it just did.
+            true
+        };
+        let parent_for_steps = if do_engage {
+            match engage_planner_loop(
+                ctx,
+                cycle_id,
+                primary_event_id,
+                if re_engages == 0 { interrupt_first_pass } else { false },
+                &input_signal,
+            )
+            .await?
+            {
+                Some(proposal_id) => Some(proposal_id),
+                None => {
+                    if re_engages == 0 {
+                        tracing::warn!(
+                            "planner gave up after retry cap; cycle ends without a commit"
+                        );
+                    }
+                    None
                 }
             }
-            None => {
-                tracing::warn!(
-                    "planner gave up after retry cap; cycle ends without a commit"
-                );
+        } else {
+            Some(primary_event_id)
+        };
+
+        let Some(parent_event) = parent_for_steps else {
+            break;
+        };
+
+        let mut dispatched_sync = false;
+        let mut dispatched_async = false;
+        while let Some((step_idx, step)) = ctx.wm.next_step() {
+            // Look up the tool's kind so we can decide whether to re-engage
+            // the planner after the drain. Async steps re-enter via
+            // tool_result observation; sync steps need re-engagement to
+            // turn the result into a user-facing reply.
+            let async_step = ctx
+                .tools
+                .get(&step.action.tool_name)
+                .map(|t| matches!(t.kind(), ToolKind::Async))
+                .unwrap_or(false);
+            execute_step(
+                ctx,
+                cycle_id,
+                parent_event,
+                step_idx as u32,
+                primary_event_id,
+                input_signal.clone(),
+            )
+            .await?;
+            if async_step {
+                dispatched_async = true;
+            } else {
+                dispatched_sync = true;
             }
+            // execute_step may have transitioned the step to Pending
+            // (async dispatch) rather than Done. In that case next_step
+            // returns None and we exit; the rest of the plan resumes
+            // when the tool_result observation lands.
         }
-    } else if let Some((step_idx, _)) = ctx.wm.next_step() {
-        execute_step(
-            ctx,
-            cycle_id,
-            primary_event_id,
-            step_idx as u32,
-            primary_event_id,
-            input_signal.clone(),
-        )
-        .await?;
+
+        // Re-engage decision. Conditions for another planner call:
+        //   - we actually dispatched something this round (otherwise the
+        //     planner produced no plan and won't suddenly produce one),
+        //   - everything that fired was sync (async dispatches will
+        //     re-enter via tool_result observation, no need to re-engage),
+        //   - the plan is exhausted (nothing pending),
+        //   - we're under the runaway cap.
+        if !dispatched_sync || dispatched_async || !ctx.wm.plan_exhausted() {
+            break;
+        }
+        if re_engages + 1 >= MAX_PLANNER_REENGAGE {
+            break;
+        }
+        re_engages += 1;
     }
 
     // 6. CycleEnd + durability
@@ -389,6 +459,58 @@ fn replay_priority_for(
     (val + novelty) / 2.0
 }
 
+/// Mirror an Episode into `corpus/episodes/YYYY-MM-DD.jsonl` + the SQLite
+/// index. Best-effort: a SQLite hiccup logs a warning but never fails the
+/// cycle — the trace EpisodeWrite is still the primary durable record;
+/// the corpus episodes table exists so sleep-time RL training has
+/// fast random access by id and can replay sessions.
+#[allow(clippy::too_many_arguments)]
+async fn append_corpus_episode<P, E, A, H>(
+    ctx: &CycleCtx<'_, P, E, A, H>,
+    episode_id: EpisodeId,
+    stim_text: &str,
+    reason: &str,
+    action: &Action,
+    outcome: &EpisodeOutcome,
+    input_signal: &AmygdalaSignal,
+    candidate_signal: &AmygdalaSignal,
+    outcome_signal: &AmygdalaSignal,
+) where
+    P: ?Sized,
+    E: ?Sized,
+    A: ?Sized,
+{
+    let ep = naomi_corpus::Episode {
+        id: episode_id.to_string(),
+        session_id: ctx.thread_id.map(|t| t.to_string()),
+        created_at: chrono::Utc::now(),
+        state: serde_json::json!({
+            "stimulus": stim_text,
+            "reason": reason,
+            "input_signal":     amygdala_signal_to_json(input_signal),
+            "candidate_signal": amygdala_signal_to_json(candidate_signal),
+        }),
+        action: serde_json::to_value(action).unwrap_or(serde_json::Value::Null),
+        outcome: Some(serde_json::json!({
+            "outcome": serde_json::to_value(outcome).unwrap_or(serde_json::Value::Null),
+            "outcome_signal": amygdala_signal_to_json(outcome_signal),
+        })),
+    };
+    let mut corpus = ctx.corpus.lock().await;
+    if let Err(e) = corpus.append_episode(&ep) {
+        tracing::warn!(error = %e, "corpus.append_episode failed");
+    }
+}
+
+fn amygdala_signal_to_json(s: &AmygdalaSignal) -> serde_json::Value {
+    serde_json::json!({
+        "valence":           s.valence,
+        "arousal":           s.arousal,
+        "novelty":           s.novelty,
+        "interrupt_strength": s.interrupt_strength,
+    })
+}
+
 /// Sync path: after `ExecutorResult` lands, take the Outcome readout,
 /// compose an Episode, write it to the trace + hippocampus, and push
 /// into WM's salience ring.
@@ -451,12 +573,12 @@ where
             plan_id,
             step_index,
             stimulus_event_id,
-            action,
-            reason,
-            outcome,
-            input_signal,
-            candidate_signal,
-            outcome_signal,
+            action: action.clone(),
+            reason: reason.clone(),
+            outcome: outcome.clone(),
+            input_signal: input_signal.clone(),
+            candidate_signal: candidate_signal.clone(),
+            outcome_signal: outcome_signal.clone(),
             summary_text: summary_text.clone(),
             summary_embedding_ref: format!("inline-{episode_id}"),
             tags: Vec::new(),
@@ -484,6 +606,19 @@ where
         .map_err(|e| OrchestratorError::Hippocampus(e.to_string()))?;
 
     write_event(ctx, &event).await?;
+
+    append_corpus_episode(
+        ctx,
+        episode_id,
+        stim_text,
+        &reason,
+        &action,
+        &outcome,
+        &input_signal,
+        &candidate_signal,
+        &outcome_signal,
+    )
+    .await;
 
     ctx.wm.record_episode(summary_text, abs_val);
     Ok(())
@@ -623,12 +758,12 @@ where
             plan_id: pending.plan_id,
             step_index: pending.step_index,
             stimulus_event_id: pending.stimulus_event_id,
-            action: pending.action,
-            reason: pending.reason,
-            outcome,
-            input_signal: pending.input_signal,
-            candidate_signal: pending.candidate_signal,
-            outcome_signal,
+            action: pending.action.clone(),
+            reason: pending.reason.clone(),
+            outcome: outcome.clone(),
+            input_signal: pending.input_signal.clone(),
+            candidate_signal: pending.candidate_signal.clone(),
+            outcome_signal: outcome_signal.clone(),
             summary_text: summary_text.clone(),
             summary_embedding_ref: format!("inline-{episode_id}"),
             tags: Vec::new(),
@@ -656,6 +791,20 @@ where
         .map_err(|e| OrchestratorError::Hippocampus(e.to_string()))?;
 
     write_event(ctx, &event).await?;
+
+    append_corpus_episode(
+        ctx,
+        episode_id,
+        &stim_text,
+        &pending.reason,
+        &pending.action,
+        &outcome,
+        &pending.input_signal,
+        &pending.candidate_signal,
+        &outcome_signal,
+    )
+    .await;
+
     ctx.wm.record_episode(summary_text, abs_val);
     Ok(())
 }
@@ -768,13 +917,67 @@ where
         cycle_id,
         Some(parent),
         Payload::HippoRetrieval(HippoRetrieval {
-            query: query_text,
+            query: query_text.clone(),
             episode_ids: hits.iter().map(|h| h.episode_id).collect(),
             scores: hits.iter().map(|h| h.score).collect(),
         }),
     )
     .await?;
+
+    // Knowledge-engine retrieval. Reuse the same query embedding to pull
+    // the top-k memory hits from the corpus and surface their bodies in
+    // the planner's `## retrieved` block. Trace and inbox kinds are
+    // skipped for v1 — only curated memories (which have human-readable
+    // titles + bounded length) are useful as inline context.
+    let opts = naomi_corpus::RetrievalOpts {
+        limit: ctx.config.tunables.retrieval_top_k as usize,
+        ..Default::default()
+    };
+    let corpus_hits = {
+        let corpus = ctx.corpus.lock().await;
+        corpus
+            .retrieve(&query_vec, &opts)
+            .map_err(|e| OrchestratorError::Hippocampus(format!("corpus.retrieve: {e}")))?
+    };
+    let mut slots: Vec<RetrievedSlot> = Vec::with_capacity(corpus_hits.len());
+    for h in corpus_hits {
+        if !matches!(h.kind, naomi_corpus::NodeKind::Memory) {
+            continue;
+        }
+        let body = {
+            let corpus = ctx.corpus.lock().await;
+            corpus.read_memory(&h.node_id).ok().map(|m| m.body)
+        };
+        if let Some(body) = body {
+            slots.push(RetrievedSlot {
+                content: format!(
+                    "# memory: {} (sim={:.2}, pr={:.2})\n{}",
+                    h.node_id,
+                    h.similarity,
+                    h.pagerank,
+                    truncate_utf8(&body, 800),
+                ),
+                score: h.score,
+            });
+        }
+    }
+    if !slots.is_empty() {
+        ctx.wm.set_corpus_retrieval(slots);
+    }
     Ok(())
+}
+
+/// Truncate to at most `max_bytes`, snapping to a UTF-8 char boundary so
+/// we never slice mid-codepoint. Appends an ellipsis if truncation occurred.
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &s[..end])
 }
 
 async fn fan_out_amygdala_consume<P, E, A, H>(
@@ -1096,7 +1299,21 @@ where
 /// fallback when the underlying server doesn't surface `resp.tool_calls`
 /// — `llama_cpp.server` doesn't, so this is the live path on the local
 /// stack today.
+///
+/// We strip `<think>...</think>` regions first because Qwen routinely
+/// mentions the literal text `<tool_call>` inside its reasoning prose
+/// ("I should emit two `<tool_call>` blocks…"). Without the strip, that
+/// stray opener inside think gets matched against the *first real*
+/// `</tool_call>`, eating the first tool call's body and leaving the
+/// parser to start at the second — producing N-1 calls when the model
+/// emitted N. Cap-std unit tests caught this; the symptom in the field
+/// was multi-step plans silently dropping their first step.
 fn parse_qwen_tool_calls_from_text(text: &str) -> Vec<naomi_inference::ToolCall> {
+    let cleaned = strip_think_blocks(text);
+    parse_qwen_tool_calls_excluding_think(&cleaned)
+}
+
+fn parse_qwen_tool_calls_excluding_think(text: &str) -> Vec<naomi_inference::ToolCall> {
     let mut out = Vec::new();
     let mut cursor = 0usize;
     while let Some(open) = text[cursor..].find("<tool_call>") {
@@ -1804,7 +2021,7 @@ where
 
 #[cfg(test)]
 mod strip_tests {
-    use super::{strip_think_blocks, strip_tool_call_blocks};
+    use super::{parse_qwen_tool_calls_from_text, strip_think_blocks, strip_tool_call_blocks};
 
     #[test]
     fn strips_single_tool_call_keeps_think() {
@@ -1816,6 +2033,28 @@ mod strip_tests {
     fn strips_multiple_tool_calls() {
         let s = "<tool_call>{}</tool_call>between<tool_call>{}</tool_call>";
         assert_eq!(strip_tool_call_blocks(s), "between");
+    }
+
+    #[test]
+    fn parser_ignores_tool_call_mention_inside_think() {
+        // Reproduces the multi-step plan stall: Qwen's reasoning prose
+        // mentions the literal `<tool_call>` tag, then emits two real
+        // tool_call blocks. Without the think-strip, the prose mention
+        // gets matched against the first real `</tool_call>`, eating
+        // the first tool call body and leaving the parser to start
+        // *after* it — so what looked like 2 calls produced only 1.
+        let s = "<think>I should emit two <tool_call> blocks for each write_file operation.</think>\n\
+                 <tool_call>{\"name\":\"write_file\",\"arguments\":{\"file_path\":\"a.md\",\"content\":\"x\"}}</tool_call>\n\
+                 <tool_call>{\"name\":\"write_file\",\"arguments\":{\"file_path\":\"b.md\",\"content\":\"y\"}}</tool_call>";
+        let calls = parse_qwen_tool_calls_from_text(s);
+        assert_eq!(calls.len(), 2, "both real tool calls must be parsed");
+        // Decode arguments back to verify each call's identity.
+        let parsed: Vec<serde_json::Value> = calls
+            .iter()
+            .map(|c| serde_json::from_str(&c.function.arguments).unwrap())
+            .collect();
+        assert_eq!(parsed[0]["file_path"], "a.md");
+        assert_eq!(parsed[1]["file_path"], "b.md");
     }
 
     #[test]

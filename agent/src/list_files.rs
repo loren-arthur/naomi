@@ -11,13 +11,38 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use crate::executor::{Tool, ToolError, ToolKind};
+use crate::read_allowlist::ReadAllowlist;
 
 const DEFAULT_MAX_ENTRIES: usize = 200;
 const MAX_MAX_ENTRIES: usize = 2000;
 const MAX_RECURSION_DEPTH: usize = 12;
 const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", "__pycache__", ".venv"];
 
-pub struct ListFilesTool;
+/// Listing only exposes filenames + metadata, never file content. The
+/// allowlist gates which directories the planner can list. Unlike reads,
+/// we use the cap-std handle only for the *gate* (resolve), then walk
+/// via std::fs from the canonical absolute path — symlinks within the
+/// listing surface as `kind: symlink` entries with their target visible
+/// but their contents never read.
+pub struct ListFilesTool {
+    allow: Option<ReadAllowlist>,
+}
+
+impl Default for ListFilesTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ListFilesTool {
+    pub fn new() -> Self {
+        Self { allow: None }
+    }
+
+    pub fn with_allowlist(allow: ReadAllowlist) -> Self {
+        Self { allow: Some(allow) }
+    }
+}
 
 #[async_trait]
 impl Tool for ListFilesTool {
@@ -56,7 +81,17 @@ impl Tool for ListFilesTool {
                 tool: "list_files".into(),
                 message: "missing string field 'path'".into(),
             })?;
-        let root = PathBuf::from(path_str);
+        let root = match &self.allow {
+            Some(allow) => {
+                // Gate on the allowlist's cap-std capability. The Dir
+                // accept proves the path resolves safely under an
+                // allowed root; we then walk via std::fs from the
+                // canonical absolute path (root_path.join(rel)).
+                let resolved = allow.resolve(path_str, "list_files")?;
+                resolved.root_path.join(&resolved.rel)
+            }
+            None => PathBuf::from(path_str),
+        };
         let recursive = args
             .get("recursive")
             .and_then(|v| v.as_bool())
@@ -266,7 +301,7 @@ mod tests {
             .await
             .unwrap();
 
-        let tool = ListFilesTool;
+        let tool = ListFilesTool::new();
         let out = tool
             .execute(json!({ "path": dir.path().to_str().unwrap() }))
             .await
@@ -285,7 +320,7 @@ mod tests {
         tokio::fs::write(dir.path().join("b.pdf"), "y").await.unwrap();
         tokio::fs::write(dir.path().join("c.pdf"), "z").await.unwrap();
 
-        let tool = ListFilesTool;
+        let tool = ListFilesTool::new();
         let out = tool
             .execute(json!({
                 "path": dir.path().to_str().unwrap(),
@@ -315,7 +350,7 @@ mod tests {
             .await
             .unwrap();
 
-        let tool = ListFilesTool;
+        let tool = ListFilesTool::new();
         let out = tool
             .execute(json!({
                 "path": dir.path().to_str().unwrap(),
@@ -346,7 +381,7 @@ mod tests {
             .await
             .unwrap();
 
-        let tool = ListFilesTool;
+        let tool = ListFilesTool::new();
         let out = tool
             .execute(json!({
                 "path": dir.path().to_str().unwrap(),
@@ -374,7 +409,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let tool = ListFilesTool;
+        let tool = ListFilesTool::new();
         let out = tool
             .execute(json!({
                 "path": dir.path().to_str().unwrap(),
@@ -388,7 +423,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_dir_errors() {
-        let tool = ListFilesTool;
+        let tool = ListFilesTool::new();
         let err = tool
             .execute(json!({ "path": "/nonexistent/dir" }))
             .await

@@ -515,6 +515,15 @@ impl WorkingMemory {
         });
     }
 
+    /// Replace the `## retrieved` block surfaced to the planner with the
+    /// supplied slots. Called from the cycle's corpus-retrieval fan-out
+    /// once per cycle (overwriting per-obs results from earlier obs in the
+    /// same bundle — the last obs's hits win, since that's the freshest
+    /// stimulus). Survives across cycles until cleared by nap.
+    pub fn set_corpus_retrieval(&mut self, slots: Vec<RetrievedSlot>) {
+        self.retrieved = slots;
+    }
+
     /// Attach the per-obs amygdala Δ to the items pushed for this tick.
     /// Walks the suffix of `recent_trace` that corresponds to the current
     /// observation bundle and sets each `SensorObs.delta` /

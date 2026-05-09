@@ -65,6 +65,10 @@ pub struct PumpCtx<'a, P: ?Sized, E: ?Sized, A: ?Sized, H> {
     pub hippo: &'a mut H,
     pub tools: &'a ToolRegistry,
     pub jobs: &'a Arc<JobRegistry>,
+    /// Knowledge-engine storage layer. Shared via an async mutex so tools
+    /// running in parallel (in-cycle sync tools, async background jobs,
+    /// embedder backfill) can all touch it without stepping on each other.
+    pub corpus: &'a Arc<TokioMutex<naomi_corpus::Corpus>>,
     pub thread_id: Option<ThreadId>,
     pub adapter_id: Option<AdapterId>,
     pub sensors: &'a mut Vec<Box<dyn Sensor>>,
@@ -164,6 +168,7 @@ where
             hippo: ctx.hippo,
             tools: ctx.tools,
             jobs: ctx.jobs,
+            corpus: ctx.corpus,
             thread_id: ctx.thread_id,
             adapter_id: ctx.adapter_id.clone(),
             tui_bus: ctx.tui_bus.clone(),
@@ -926,6 +931,9 @@ mod tests {
         let planner = StubPlanner::new();
         let embedder = StubEmbedder::default();
         let amygdala = StubAmygdala::new();
+        let corpus = Arc::new(TokioMutex::new(
+            naomi_corpus::Corpus::open(dir.join("corpus")).unwrap(),
+        ));
         let mut wm = WorkingMemory::default();
         wm.push_turn(Message {
             role: Role::User,
@@ -954,6 +962,7 @@ mod tests {
             hippo: &mut hippo,
             tools: &tools,
             jobs: &jobs,
+            corpus: &corpus,
             thread_id: None,
             adapter_id: None,
             sensors: &mut sensors,

@@ -24,11 +24,12 @@ use naomi_inference::{AmygdalaTrunk, Embedder, NaomiId, Planner};
 use naomi_orchestrator::cfg::NaomiCfg;
 use naomi_orchestrator::dev_stubs::{StubAmygdala, StubEmbedder, StubPlanner};
 use naomi_orchestrator::{
-    Config, DeepRecallTool, InMemoryHippocampus, JobRegistry, KillJobTool,
-    LifecycleHandle, LifecycleSignal, NeuromodBus, ProcessStatusSensor, Prompts, PumpCtx,
-    PythonRemoteTool, RemoteTool, Sensor, SpeechSink, StartSleepTool, StdinChat, TakeNapTool,
-    TappedPlanner, Tool, ToolRegistry, ToolResultSensor, TuiBus, TuiSensor, Tunables,
-    WorkerHandle, WorkingMemory, run_pump, run_tui, run_worker, tui_layer,
+    Config, DeepRecallTool, DeleteFileTool, EditFileTool, InMemoryHippocampus, JobRegistry,
+    LifecycleHandle, LifecycleSignal, LinkTool, ListFilesTool, MemoryIndexer, NeuromodBus,
+    ProcessStatusSensor, Prompts, PumpCtx, ReadDocChunkTool, ReadFileTool, Sensor, SpeechSink,
+    StartSleepTool, StdinChat, TakeNapTool, TappedPlanner, ToolRegistry, ToolResultSensor,
+    TuiBus, TuiSensor, Tunables, UnlinkTool, WebFetchTool, WebSearchTool, WorkerHandle,
+    WorkingMemory, WriteFileTool, run_pump, run_tui, run_worker, tui_layer,
 };
 use naomi_trace::{TraceWriter, event::Clock};
 
@@ -308,49 +309,55 @@ async fn main() -> Result<()> {
     //    name. Worker spawn is awaited here because the planner's first
     //    prompt depends on the registry being populated.
     let lifecycle = LifecycleHandle::new();
-    info!("startup: spawning tool worker");
-    let worker = match tokio::time::timeout(
-        Duration::from_secs(15),
-        WorkerHandle::spawn(&cli.data_dir, cfg.worker.run_as.as_deref()),
-    )
-    .await
-    {
-        Ok(Ok(w)) => w,
-        Ok(Err(e)) => return Err(e).context("spawn tool worker"),
-        Err(_) => {
-            anyhow::bail!(
-                "tool worker did not come up within 15s — check {}/logs/ for the worker subprocess. Last good startup was without the worker; if you need a quick unblock, set NAOMI_WORKER_DISABLE=1 (planned escape hatch) or run with --no-recover and inspect logs.",
-                cli.data_dir.display()
-            );
-        }
+    let (worker, remote_tools) = if cfg.worker.enabled {
+        info!("startup: spawning tool worker");
+        let w = match tokio::time::timeout(
+            Duration::from_secs(15),
+            WorkerHandle::spawn(&cli.data_dir, cfg.worker.run_as.as_deref()),
+        )
+        .await
+        {
+            Ok(Ok(w)) => w,
+            Ok(Err(e)) => return Err(e).context("spawn tool worker"),
+            Err(_) => {
+                anyhow::bail!(
+                    "tool worker did not come up within 15s — check {}/logs/ for the worker subprocess.",
+                    cli.data_dir.display()
+                );
+            }
+        };
+        info!("startup: worker connected, listing tools");
+        let tools =
+            match tokio::time::timeout(Duration::from_secs(10), w.list_tools()).await {
+                Ok(Ok(tools)) => tools,
+                Ok(Err(e)) => return Err(e).context("list worker tools"),
+                Err(_) => anyhow::bail!("worker list_tools hung past 10s"),
+            };
+        info!(count = tools.len(), "worker: registered remote tools");
+        (Some(w), tools)
+    } else {
+        info!("startup: tool worker disabled (knowledge-engine mode); skipping spawn");
+        (None, Vec::new())
     };
-    info!("startup: worker connected, listing tools");
-    let remote_tools = match tokio::time::timeout(Duration::from_secs(10), worker.list_tools()).await
-    {
-        Ok(Ok(tools)) => tools,
-        Ok(Err(e)) => return Err(e).context("list worker tools"),
-        Err(_) => anyhow::bail!("worker list_tools hung past 10s"),
-    };
-    info!(count = remote_tools.len(), "worker: registered remote tools");
 
     let (jobs, job_completions) = JobRegistry::new();
 
+    // Knowledge-engine tool surface. Worker still spawns (vestigial — the
+    // remote-tool enumeration is intentionally not registered) but every
+    // tool the planner sees runs in-process. bash / pip_install / python /
+    // kill_job were dropped because the knowledge engine doesn't execute
+    // arbitrary code.
+    //
+    // Read-side tools are unscoped — the planner needs to read across
+    // memories/, inbox/, events/, episodes/, prompts/, and may want to
+    // read project source the user copies in. Write-side tools are
+    // path-scoped to memories/ via `MemoryIndexer` (registered below
+    // alongside the corpus open).
+    let _ = remote_tools; // intentionally unused; see comment above.
     let mut tools = ToolRegistry::new();
     tools.register(Arc::new(TakeNapTool::new(lifecycle.clone())));
     tools.register(Arc::new(StartSleepTool::new(lifecycle.clone())));
     tools.register(Arc::new(DeepRecallTool));
-    tools.register(Arc::new(KillJobTool::new(jobs.clone())));
-    for desc in remote_tools {
-        // Python is the one async tool: it goes through SpawnPython /
-        // CancelPython on the worker protocol, not Execute. Every other
-        // remote tool is sync.
-        let tool: Arc<dyn Tool> = if desc.name == "python" {
-            Arc::new(PythonRemoteTool::new(desc, worker.clone()))
-        } else {
-            Arc::new(RemoteTool::new(desc, worker.clone()))
-        };
-        tools.register(tool);
-    }
 
     // 8. Sensors. TUI swaps stdin for the input-field channel; `--ipc`
     // swaps stdin for an mpsc fed by the IPC server's `POST /input`.
@@ -433,15 +440,15 @@ async fn main() -> Result<()> {
         None => inner_planner,
     };
 
-    let embedder: Box<dyn Embedder> = match (cfg.embedder.enabled, &embedder_url) {
+    let embedder: Arc<dyn Embedder> = match (cfg.embedder.enabled, &embedder_url) {
         (false, _) | (_, None) => {
             info!(dim = embedder_dim, "embedder: stub");
-            Box::new(StubEmbedder::new(embedder_dim))
+            Arc::new(StubEmbedder::new(embedder_dim))
         }
         (true, Some(url)) => {
             info!(url = %url, model = %embedder_model, "embedder: HTTP");
             let endpoint = HttpEndpoint::new(url.clone(), embedder_model.clone());
-            Box::new(OpenAiCompatEmbedder::new(endpoint).context("build embedder")?)
+            Arc::new(OpenAiCompatEmbedder::new(endpoint).context("build embedder")?)
         }
     };
 
@@ -495,6 +502,84 @@ async fn main() -> Result<()> {
         (None, true) => SpeechSink::Silent,
         (None, false) => SpeechSink::Stdout,
     };
+    // Open the knowledge-engine corpus with split roots: loren-only state
+    // (trace, SQLite, episodes, checkpoints) stays under `--data-dir`;
+    // naomi's read+write workspace (memories/, inbox/) lives under
+    // `cfg.paths.workspace` (default `~/naomi`). The planner's edit
+    // surface gets locked to the workspace root in pass 2 of the cap-std
+    // refactor; this pass just relocates the directories.
+    let workspace_dir = cfg.paths.resolved_workspace();
+    info!(
+        data_dir = %config.data_dir.display(),
+        workspace = %workspace_dir.display(),
+        "corpus: opening with split roots",
+    );
+    let corpus = Arc::new(tokio::sync::Mutex::new(
+        naomi_corpus::Corpus::open_split(&config.data_dir, &workspace_dir)
+            .context("open knowledge-engine corpus")?,
+    ));
+    let corpus_embedder = Arc::new(naomi_orchestrator::CorpusEmbedder::new(
+        Arc::clone(&embedder),
+        Arc::clone(&corpus),
+        naomi_id,
+    ));
+
+    // Register the write-side and stateful-read tools now that the corpus
+    // exists. EditFile + WriteFile are scoped to memories/ via MemoryIndexer
+    // and every successful write re-indexes + embeds. ReadDocChunkTool is
+    // bound to inbox/ so reads of inbox files resume from SQLite and write
+    // progress back (EOF transitions the row to status=done — the trigger
+    // end-of-doc consolidation watches for).
+    let memories_dir = corpus.lock().await.layout().memories_dir();
+    let inbox_dir = corpus.lock().await.layout().inbox_dir();
+    let indexer = MemoryIndexer::open(
+        Arc::clone(&corpus),
+        Some(Arc::clone(&corpus_embedder)),
+        memories_dir.clone(),
+    )
+    .context("open cap-std capability over memories_dir")?;
+
+    // Build the read allowlist: workspace + data_dir are always
+    // implicit (otherwise the corpus and traces aren't readable);
+    // additional roots come from `[reads] allow` (default `~/repo`,
+    // `~/3p`). Each becomes a cap-std Dir capability — the kernel
+    // refuses any read that escapes via symlink, `..`, or race-attack
+    // file swap.
+    let mut read_roots: Vec<PathBuf> = Vec::new();
+    read_roots.push(workspace_dir.clone());
+    read_roots.push(config.data_dir.clone());
+    for extra in cfg.reads.resolved_allow() {
+        if !read_roots.iter().any(|r| r == &extra) {
+            read_roots.push(extra);
+        }
+    }
+    info!(
+        roots = ?read_roots.iter().map(|r| r.display().to_string()).collect::<Vec<_>>(),
+        "read_allowlist: configured roots",
+    );
+    let allowlist = naomi_orchestrator::ReadAllowlist::open(read_roots)
+        .context("open cap-std capabilities for read allowlist")?;
+
+    tools.register(Arc::new(WriteFileTool::with_corpus(indexer.clone())));
+    tools.register(Arc::new(EditFileTool::with_corpus(indexer.clone())));
+    tools.register(Arc::new(ReadFileTool::with_allowlist(allowlist.clone())));
+    tools.register(Arc::new(ListFilesTool::with_allowlist(allowlist.clone())));
+    tools.register(Arc::new(ReadDocChunkTool::with_corpus_and_allowlist(
+        Arc::clone(&corpus),
+        inbox_dir,
+        allowlist,
+    )));
+    tools.register(Arc::new(LinkTool::new(indexer.clone())));
+    tools.register(Arc::new(UnlinkTool::new(indexer.clone())));
+    tools.register(Arc::new(DeleteFileTool::new(indexer)));
+    let _ = memories_dir; // now consumed by the indexer
+    tools.register(Arc::new(WebSearchTool::new()));
+    let inbox_dir_for_fetch = corpus.lock().await.layout().inbox_dir();
+    tools.register(Arc::new(
+        WebFetchTool::open(Arc::clone(&corpus), inbox_dir_for_fetch)
+            .context("open cap-std capability over inbox_dir")?,
+    ));
+
     let mut pump_ctx = PumpCtx {
         config: &config,
         clock: &clock,
@@ -508,6 +593,7 @@ async fn main() -> Result<()> {
         hippo: &mut hippo,
         tools: &tools,
         jobs: &jobs,
+        corpus: &corpus,
         thread_id: None,
         adapter_id: None,
         sensors: &mut sensors,
@@ -568,7 +654,9 @@ async fn main() -> Result<()> {
         sup.stop_all().await;
     }
 
-    worker.shutdown().await;
+    if let Some(w) = &worker {
+        w.shutdown().await;
+    }
 
     if let Err(e) = trace.shutdown().await {
         warn!("trace writer shutdown error: {e}");

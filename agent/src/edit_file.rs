@@ -6,17 +6,36 @@
 //! verbatim. To create a new file or overwrite one wholesale, use
 //! `write_file` instead.
 //!
-//! Atomic-ish: writes go through `write_file::atomic_write` (a sibling
-//! tempfile + rename), so a crash mid-write doesn't leave a half-written
-//! file.
+//! Atomic via cap-std: read through the capability, write through it,
+//! all rooted at memories_dir. See `write_file` for the cap-std model.
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use crate::executor::{Tool, ToolError, ToolKind};
-use crate::write_file::atomic_write;
+use crate::write_file::{ambient_atomic_write, MemoryIndexer};
 
-pub struct EditFileTool;
+pub struct EditFileTool {
+    indexer: Option<MemoryIndexer>,
+}
+
+impl Default for EditFileTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EditFileTool {
+    pub fn new() -> Self {
+        Self { indexer: None }
+    }
+
+    pub fn with_corpus(indexer: MemoryIndexer) -> Self {
+        Self {
+            indexer: Some(indexer),
+        }
+    }
+}
 
 #[async_trait]
 impl Tool for EditFileTool {
@@ -27,7 +46,9 @@ impl Tool for EditFileTool {
         "Replace the unique occurrence of `old_string` with `new_string` in \
          an existing file. `old_string` must match exactly once — include \
          enough context to make it unique. To create a new file or overwrite \
-         one wholesale, use `write_file` instead."
+         one wholesale, use `write_file` instead. When run by the orchestrator \
+         the file_path must be inside the memories/ directory; the post-edit \
+         content is then re-indexed into the corpus automatically."
     }
     fn kind(&self) -> ToolKind {
         ToolKind::External
@@ -72,59 +93,86 @@ impl Tool for EditFileTool {
                 message: "missing 'new_string'".into(),
             })?;
 
-        let original = tokio::fs::read_to_string(path)
-            .await
-            .map_err(|e| ToolError::Failed(format!("read {path}: {e}")))?;
-        let count = original.matches(old).count();
-        if count == 0 {
-            // Help the caller diagnose: a no-match almost always means
-            // either (a) the file changed since they last saw it (their
-            // own previous edit_file call moved/rewrote the region), or
-            // (b) whitespace/indentation differs from what they're
-            // sending. Surface enough context to decide which without
-            // making the message useless prose.
-            let prefix_match = matched_prefix_len(old, &original);
-            return Err(ToolError::Failed(format!(
-                "old_string ({old_len} bytes) not found in {path} ({file_len} bytes). \
-                 Longest matching prefix of old_string in the file: {prefix_match} bytes. \
-                 Re-run read_file path=\"{path}\" — the file may have changed since you \
-                 last saw it (your own previous edit_file call may have moved or rewrote \
-                 the region), or the indentation/whitespace in old_string may not match \
-                 the file verbatim.",
-                old_len = old.len(),
-                file_len = original.len(),
-            )));
+        match &self.indexer {
+            Some(idx) => {
+                let rel = idx.resolve_relative(path, "edit_file")?;
+                let original = idx.read_to_string(&rel)?;
+                let count = original.matches(old).count();
+                if count == 0 {
+                    let prefix_match = matched_prefix_len(old, &original);
+                    return Err(ToolError::Failed(format!(
+                        "old_string ({old_len} bytes) not found in {p} ({file_len} bytes). \
+                         Longest matching prefix of old_string in the file: {prefix_match} bytes. \
+                         Re-run read_file file_path=\"{p}\" — the file may have changed since you \
+                         last saw it (your own previous edit_file call may have moved or rewrote \
+                         the region), or the indentation/whitespace in old_string may not match \
+                         the file verbatim.",
+                        p = rel.display(),
+                        old_len = old.len(),
+                        file_len = original.len(),
+                    )));
+                }
+                if count > 1 {
+                    return Err(ToolError::Failed(format!(
+                        "old_string matches {count} times in {}; must be unique. \
+                         Add more surrounding context to old_string until it appears exactly once.",
+                        rel.display()
+                    )));
+                }
+                let updated = original.replacen(old, new, 1);
+                idx.atomic_write(&rel, updated.as_bytes())?;
+                idx.after_write(&rel).await?;
+                Ok(json!({
+                    "op": "replaced",
+                    "bytes_written": updated.len(),
+                    "old_len": old.len(),
+                    "new_len": new.len(),
+                    "path": idx.memories_dir.join(&rel).to_string_lossy(),
+                }))
+            }
+            None => {
+                let abs = std::path::PathBuf::from(path);
+                let original = tokio::fs::read_to_string(&abs)
+                    .await
+                    .map_err(|e| ToolError::Failed(format!("read {}: {e}", abs.display())))?;
+                let count = original.matches(old).count();
+                if count == 0 {
+                    let prefix_match = matched_prefix_len(old, &original);
+                    return Err(ToolError::Failed(format!(
+                        "old_string ({old_len} bytes) not found in {p} ({file_len} bytes). \
+                         Longest matching prefix of old_string in the file: {prefix_match} bytes.",
+                        p = abs.display(),
+                        old_len = old.len(),
+                        file_len = original.len(),
+                    )));
+                }
+                if count > 1 {
+                    return Err(ToolError::Failed(format!(
+                        "old_string matches {count} times in {}; must be unique.",
+                        abs.display()
+                    )));
+                }
+                let updated = original.replacen(old, new, 1);
+                ambient_atomic_write(&abs, updated.as_bytes()).await?;
+                Ok(json!({
+                    "op": "replaced",
+                    "bytes_written": updated.len(),
+                    "old_len": old.len(),
+                    "new_len": new.len(),
+                    "path": abs.to_string_lossy(),
+                }))
+            }
         }
-        if count > 1 {
-            return Err(ToolError::Failed(format!(
-                "old_string matches {count} times in {path}; must be unique. \
-                 Add more surrounding context to old_string until it appears exactly once."
-            )));
-        }
-        let updated = original.replacen(old, new, 1);
-        atomic_write(path.as_ref(), updated.as_bytes()).await?;
-        Ok(json!({
-            "op": "replaced",
-            "bytes_written": updated.len(),
-            "old_len": old.len(),
-            "new_len": new.len(),
-        }))
     }
 }
 
 /// Longest prefix of `needle` that appears anywhere in `haystack`. Used by
-/// edit_file's no-match error to tell the caller "you got N bytes in
-/// before diverging" — that's usually enough to localize an indentation
-/// or trailing-whitespace mismatch without dumping the whole file.
-///
-/// Cheap and dumb: walks the prefix lengths from longest to shortest,
-/// short-circuits at the first hit. Quadratic worst case, but bounded
-/// by `needle.len()` and only runs on the error path.
+/// edit_file's no-match error to localize an indentation/whitespace
+/// mismatch without dumping the whole file.
 fn matched_prefix_len(needle: &str, haystack: &str) -> usize {
     if needle.is_empty() {
         return 0;
     }
-    // Walk down by char boundaries so we never slice mid-codepoint.
     let mut end = needle.len();
     while end > 0 {
         if needle.is_char_boundary(end) {
@@ -160,7 +208,6 @@ mod tests {
     }
     #[test]
     fn matched_prefix_len_handles_multibyte() {
-        // 'é' is 2 bytes; ensure we don't slice mid-codepoint.
         assert_eq!(matched_prefix_len("café", "café au lait"), 5);
     }
 }

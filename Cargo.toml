@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["agent", "inference", "orchestrator", "trace"]
+members = ["agent", "corpus", "inference", "orchestrator", "trace"]
 
 [workspace.package]
 edition = "2024"
@@ -28,3 +28,8 @@ axum = "0.8"
 tower-http = { version = "0.6", features = ["trace"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 futures = "0.3"
+serde_yaml = "0.9"
+rusqlite = { version = "0.32", features = ["bundled", "chrono"] }
+petgraph = "0.6"
+walkdir = "2"
+cap-std = "3"
