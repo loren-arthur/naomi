@@ -1163,6 +1163,29 @@ where
                 if iteration >= ctx.config.tunables.planner_retry_cap {
                     return Ok(None);
                 }
+                // Adaptive WM eviction on retry. Blind retry with the
+                // same prompt is wasted inference if the failure was
+                // truncation-driven (Qwen ran out of generation budget
+                // because the prompt was too big). Each retry trims WM
+                // to a progressively tighter target so we strictly
+                // claw back response budget. 0.75^retry_n of current
+                // gives 75/56/42/32% by iteration 4 — enough to break
+                // out of bloat without nuking goal-relevant context
+                // (the salience-tiered eviction in `shed_to_fit_chat`
+                // keeps the highest-valence items regardless of age).
+                let current = ctx.wm.rendered_chat_chars();
+                let target = (current as f32 * 0.75) as usize;
+                let shed = ctx.wm.shed_to_fit_chat(target);
+                if shed > 0 {
+                    tracing::warn!(
+                        iteration,
+                        before_chars = current,
+                        after_chars = ctx.wm.rendered_chat_chars(),
+                        target,
+                        shed,
+                        "planner retry: aggressive eviction to free response budget"
+                    );
+                }
                 iteration += 1;
                 prior_proposal = None;
                 prior_interrupt = Some(ctx.bus.snapshot());

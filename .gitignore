@@ -1,5 +1,10 @@
 **/target/**
 
+# Web client build artifacts
+**/node_modules/
+**/dist/
+*.tsbuildinfo
+
 # Naomi runtime data — traces, checkpoints, per-user; never check in.
 naomi-data/
 naomi-data-*/

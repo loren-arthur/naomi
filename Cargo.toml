@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["agent", "corpus", "inference", "orchestrator", "trace"]
+members = ["agent", "clients/naomi-web/server", "corpus", "inference", "orchestrator", "trace"]
 
 [workspace.package]
 edition = "2024"

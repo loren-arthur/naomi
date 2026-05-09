@@ -56,6 +56,11 @@ enum ToolKind {
     Async,       // dispatched via JobRegistry; returns JobId immediately, result re-enters
                  // as a tool_result observation on a later cycle
 }
+// Note: the source enum is currently `{ External, Internal, Async }`; the
+// External/Internal split exists for an amygdala-veto-at-commit gate that
+// the knowledge engine doesn't use (cap-std covers containment, planner
+// judgment covers intent). Collapse to {Sync, Async} is queued — this doc
+// anticipates the post-collapse shape since the gate is already inert.
 ```
 
 **Currently registered tool surface** (knowledge-engine setup; see [agent/src/main.rs](../../agent/src/main.rs)):
@@ -94,9 +99,8 @@ The amygdala can interrupt and the planner can override. That handles "this look
 
 ## Open questions
 
-- **Sandbox tech.** `bwrap`, `firejail`, or just trust? Default: bwrap-by-default for shell tools.
-- **Concurrency.** Multiple in-flight external actions, or strictly serial? Default: serial. Multi-action plans run one step at a time per cycle.
-- **Hard-confirmation list.** Which tools require user confirmation regardless of planner / amygdala state? At minimum: anything that hits production, anything irreversible at scale. Define a list before adding such tools.
+- **Hard-confirmation list.** Which tools require user confirmation regardless of planner / amygdala state? At minimum: anything that hits production, anything irreversible at scale. Define a list before adding such tools. Cap-std handles the *containment* boundary; this is the *intent* boundary on top.
+- **Concurrency.** Multiple in-flight async dispatches concurrently are supported by JobRegistry; plan-level parallelism (independent steps fanning out) is not. Today the cycle drains plan steps serially.
 - **Idempotency.** External tools can fail mid-execution. Retry policy is per-tool; default is no auto-retry, surface the error and let the planner handle it.
 
 ## Future
