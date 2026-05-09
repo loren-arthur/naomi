@@ -34,7 +34,7 @@ use tokio::sync::Mutex as TokioMutex;
 
 use naomi_corpus::{Corpus, InboxEntry, ReadStatus};
 
-use crate::executor::{Tool, ToolError, ToolKind};
+use crate::executor::{Tool, ToolError};
 use crate::read_allowlist::ReadAllowlist;
 
 const DEFAULT_MAX_BYTES: usize = 1500;
@@ -140,9 +140,6 @@ impl Tool for ReadDocChunkTool {
          the slice plus next_offset; check eof to know when to stop. \
          Args: file_path (string, required), offset (int, optional), \
          max_bytes (int, default 1500, capped 32000)."
-    }
-    fn kind(&self) -> ToolKind {
-        ToolKind::External
     }
     fn args_schema(&self) -> Value {
         json!({

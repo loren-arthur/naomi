@@ -12,7 +12,7 @@
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
-use crate::executor::{Tool, ToolError, ToolKind};
+use crate::executor::{Tool, ToolError};
 use crate::lifecycle::{LifecycleHandle, LifecycleSignal};
 
 pub struct TakeNapTool {
@@ -32,9 +32,6 @@ impl Tool for TakeNapTool {
     }
     fn description(&self) -> &str {
         "Take a nap: clear short-term memory after summarizing, re-seed with the summary. Use when context is nearly full or focus has drifted."
-    }
-    fn kind(&self) -> ToolKind {
-        ToolKind::External
     }
     fn args_schema(&self) -> Value {
         json!({
@@ -71,9 +68,6 @@ impl Tool for StartSleepTool {
     }
     fn description(&self) -> &str {
         "Begin a sleep cycle: full reflection, labeling, and training. Use when there has been substantial wake activity since the last sleep."
-    }
-    fn kind(&self) -> ToolKind {
-        ToolKind::External
     }
     fn args_schema(&self) -> Value {
         json!({

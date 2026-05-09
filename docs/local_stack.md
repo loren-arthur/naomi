@@ -168,7 +168,7 @@ The envelope shifts when:
 | `PLANNER_QUANT` | `Q4_K_M` | Quality / VRAM / structured-output reliability |
 | `[planner] n_ctx` | `16384` | Context wall; KV scales linearly |
 | `[planner] kv_quant` | `q8_0` | Halves KV memory; auto-enables flash attention |
-| `[worker] enabled` | `false` | Knowledge engine registers all tools in-process; legacy worker subprocess off |
+| `[worker] enabled` | `false` | Tool worker subprocess off by default. Tools register in-process |
 | `LORA_RANK` | 16-64 | Adapter capacity; higher = closer to full-FT, more VRAM |
 | `LORA_DEPLOY_MODE` | `runtime` (daily) → `merge` (consolidation) | When to bake adapters into the base |
 | `MERGE_CADENCE` | ~quarterly | How often to consolidate the adapter chain |

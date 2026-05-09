@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
-use crate::executor::{Tool, ToolError, ToolKind};
+use crate::executor::{Tool, ToolError};
 use crate::read_allowlist::ReadAllowlist;
 
 const DEFAULT_MAX_ENTRIES: usize = 200;
@@ -56,9 +56,6 @@ impl Tool for ListFilesTool {
          200, capped at 2000). Returns entries with name, kind \
          (file/dir/symlink), size_bytes for files, and rel_path. Skips \
          .git/target/node_modules/__pycache__/.venv when recursing."
-    }
-    fn kind(&self) -> ToolKind {
-        ToolKind::External
     }
     fn args_schema(&self) -> Value {
         json!({

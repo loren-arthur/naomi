@@ -71,7 +71,13 @@ pub trait Tool: Send + Sync {
     fn name(&self) -> &str;
     fn description(&self) -> &str;
     fn kind(&self) -> ToolKind {
-        ToolKind::External
+        // Default: every tool dispatch goes through `JobRegistry`. The
+        // call returns immediately with a JobId, the cycle ends, and the
+        // result re-enters as a `tool_result` observation on a later
+        // cycle via `ToolResultSensor` — naturally waking the planner.
+        // Tools that need in-cycle behavior (e.g., the legacy worker's
+        // `External`/`Internal` shim) override this.
+        ToolKind::Async
     }
     /// JSON schema for the tool's args. Used in the planner prompt and to
     /// validate parsed plan steps before dispatch.

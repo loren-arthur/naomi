@@ -100,7 +100,7 @@ Both are user-invoked or idle-triggered (5 min of no chat input).
 
 | Mode | Duration | What runs | Effect on wake |
 |---|---|---|---|
-| **Idle / Nap** | seconds–minutes | Three tiers of consolidation: hippocampus labeling (Tier 1), reflection labels for sleep training (Tier 2), and trace → memories curation (Tier 3 — interruptable, just landed) | Brief pause; resumes the moment a chat line lands |
+| **Idle / Nap** | seconds–minutes | Three tiers of consolidation: hippocampus labeling (Tier 1), reflection labels for sleep training (Tier 2), and trace → memories curation (Tier 3). Interruptable | Brief pause; resumes the moment a chat line lands |
 | **Sleep** | hours | Full reflection over batches with hindsight, planner DPO + amygdala head training, salience decay, deploy | `mode` flips to `Sleep`; wake yields fully until done |
 
 The neuromod bus's `context_pressure` channel is informational and lets the planner self-throttle conciseness when full; it does not auto-trigger either mode.

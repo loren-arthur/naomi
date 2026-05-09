@@ -123,7 +123,7 @@ Config-file knobs that shape Naomi's filesystem reach. All `~`-prefixed values a
 
 | Parameter | Starting value | Effect |
 |---|---|---|
-| `[worker] enabled` | `false` | Whether to spawn the legacy tool worker subprocess. The knowledge-engine tool surface registers everything in-process (cap-std-protected), so the worker is vestigial. Set `true` only for legacy python tooling |
+| `[worker] enabled` | `false` | Whether to spawn the tool worker subprocess. Tools register in-process (cap-std-protected); the worker is only needed for separate-process code execution. Set `true` to enable |
 | `[worker] run_as` | unset | Unix user the worker drops to via `sudo -n -u <user>` when spawned. No effect when `enabled = false` |
 
 ## Planner serving ([../agent/src/cfg.rs](../agent/src/cfg.rs))

@@ -11,7 +11,7 @@ This is the binding doc; per-component detail lives in sibling files.
 | **Idle / Nap** | seconds–minutes | 5 min of no chat input, or explicit `take_nap` | Three tiers of consolidation (below). Interruptible: a chat line drops the in-flight pass. | Wake resumes on the same state |
 | **Sleep** | hours | Explicit `start_sleep` | Reflection over batches with hindsight, training, salience decay, deploy. | `mode` flips; wake yields fully |
 
-Both are interleaved with wake; nap doesn't reset Tier 1/2 in the knowledge-engine setup (the conversation thread is the unit of curation, not the unit of consolidation).
+Both are interleaved with wake. Nap doesn't reset Tier 1 or Tier 2: the conversation thread is the unit of curation, not the unit of consolidation.
 
 ## Three tiers of idle consolidation
 
@@ -30,7 +30,7 @@ Both are interleaved with wake; nap doesn't reset Tier 1/2 in the knowledge-engi
  │   one batch = one planner call (heavier)                    │
  │   cancels on wake_notify (per-batch)                        │
  ├─────────────────────────────────────────────────────────────┤
- │ Tier 3  trace → memories  (just landed; not field-tested)   │
+ │ Tier 3  trace → memories                                     │
  │   heuristic walks trace into "interesting windows":         │
  │     - group contiguous cycles by thread_id                  │
  │     - drop windows whose peak salience < 0.15               │
@@ -46,7 +46,7 @@ Both are interleaved with wake; nap doesn't reset Tier 1/2 in the knowledge-engi
  └─────────────────────────────────────────────────────────────┘
 ```
 
-Triggers in v1: idle (5 min after last chat input), and explicit `take_nap`. End-of-session is implicit (it's just a long idle). End-of-doc-read (consolidate immediately when an inbox doc hits EOF) is **deferred**.
+Triggers: idle (5 min after last chat input) and explicit `take_nap`. End-of-session is implicit (a long idle).
 
 Tier 3's window-selection floor is a handcrafted heuristic — a known training target per `feedback_naomi_heuristics_are_training_targets`. Long-term, window selection should ride on amygdala Δ + planner judgment. The floor is the v1 substrate.
 
@@ -76,10 +76,9 @@ Components no longer present as separate concerns:
 
 - **Outcome detector** = reflection (planner judges, semantically)
 - **Direct labelers** = none. RPE is a planner judgment, not a text-match
-- **Schema / skill seeding** = deferred; not run in v1
 - **Scheduler** = user invocation + idle timer
 - **Replay buffer** = a query over the trace + corpus episodes mirror, not a stateful component
-- **Hippocampus archiver** = none. Embedding happens at write; cold/hot retrieval is a future optimization
+- **Hippocampus archiver** = none. Embedding happens at write
 
 ## Components
 

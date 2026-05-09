@@ -35,7 +35,7 @@ use tokio::sync::Mutex as TokioMutex;
 use naomi_corpus::{Corpus, CorpusError};
 
 use crate::corpus_embedder::CorpusEmbedder;
-use crate::executor::{Tool, ToolError, ToolKind};
+use crate::executor::{Tool, ToolError};
 
 #[derive(Clone)]
 pub struct MemoryIndexer {
@@ -236,9 +236,6 @@ impl Tool for WriteFileTool {
          When run by the orchestrator the file_path must be inside the \
          memories/ directory; the write is then re-indexed into the \
          corpus's link graph and similarity index automatically."
-    }
-    fn kind(&self) -> ToolKind {
-        ToolKind::External
     }
     fn args_schema(&self) -> Value {
         json!({

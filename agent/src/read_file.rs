@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
-use crate::executor::{Tool, ToolError, ToolKind};
+use crate::executor::{Tool, ToolError};
 use crate::read_allowlist::ReadAllowlist;
 
 const DEFAULT_MAX_BYTES: u64 = 64 * 1024;
@@ -62,9 +62,6 @@ impl Tool for ReadFileTool {
          content, size_bytes, bytes_read, offset, truncated. If a call \
          fails with a permission error, do not retry blindly; say so to \
          the user (free text, outside any tool call) and wait."
-    }
-    fn kind(&self) -> ToolKind {
-        ToolKind::External
     }
     fn args_schema(&self) -> Value {
         json!({

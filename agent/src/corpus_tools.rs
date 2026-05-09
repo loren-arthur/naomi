@@ -14,15 +14,13 @@
 //! `InvalidArgs` before any filesystem call. The corpus-crate writes
 //! that follow are then provably confined to `memories_dir`.
 
-use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use tokio::sync::Mutex as TokioMutex;
 
-use naomi_corpus::{Corpus, CorpusError};
+use naomi_corpus::CorpusError;
 
-use crate::executor::{Tool, ToolError, ToolKind};
+use crate::executor::{Tool, ToolError};
 use crate::write_file::MemoryIndexer;
 
 fn corpus_failed(e: CorpusError) -> ToolError {
@@ -201,9 +199,6 @@ impl Tool for DeleteFileTool {
          removed; in-edges remain dangling and can be cleaned up by \
          consolidation."
     }
-    fn kind(&self) -> ToolKind {
-        ToolKind::External
-    }
     fn args_schema(&self) -> Value {
         json!({
             "type": "object",
@@ -248,8 +243,10 @@ impl Tool for DeleteFileTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use naomi_corpus::{Frontmatter, Link, Memory};
+    use naomi_corpus::{Corpus, Frontmatter, Memory};
     use std::path::Path;
+    use std::sync::Arc;
+    use tokio::sync::Mutex as TokioMutex;
 
     fn fresh() -> (tempfile::TempDir, MemoryIndexer) {
         let tmp = tempfile::tempdir().unwrap();

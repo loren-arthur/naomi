@@ -52,34 +52,30 @@ ToolDef {
 }
 
 enum ToolKind {
-    Sync,        // dispatched in-cycle; result lands in WM but doesn't open a new cycle
+    External,    // dispatched in-cycle; amygdala may interrupt at commit; result re-enters in same cycle
+    Internal,    // dispatched in-cycle; no amygdala gate; result re-enters in same cycle
     Async,       // dispatched via JobRegistry; returns JobId immediately, result re-enters
                  // as a tool_result observation on a later cycle
 }
-// Note: the source enum is currently `{ External, Internal, Async }`; the
-// External/Internal split exists for an amygdala-veto-at-commit gate that
-// the knowledge engine doesn't use (cap-std covers containment, planner
-// judgment covers intent). Collapse to {Sync, Async} is queued — this doc
-// anticipates the post-collapse shape since the gate is already inert.
 ```
 
-**Currently registered tool surface** (knowledge-engine setup; see [agent/src/main.rs](../../agent/src/main.rs)):
+**Currently registered tool surface** (see [agent/src/main.rs](../../agent/src/main.rs)):
 
 | Tool | Kind | Scope / capability |
 |---|---|---|
-| `read_file` | Sync | `ReadAllowlist` (one cap-std `Dir` per allowed root) |
-| `list_files` | Sync | `ReadAllowlist` |
-| `read_doc_chunk` | Sync | `ReadAllowlist`; resumes inbox docs by file via SQLite read-progress |
-| `write_file` | Sync | `cap_std::fs::Dir` rooted at `memories/` |
-| `edit_file` | Sync | `cap_std::fs::Dir` rooted at `memories/` |
-| `delete_file` | Sync | `cap_std::fs::Dir` rooted at `memories/` |
-| `link` / `unlink` | Sync | `cap_std::fs::Dir`; validated edge into the link graph |
+| `read_file` | External | `ReadAllowlist` (one cap-std `Dir` per allowed root) |
+| `list_files` | External | `ReadAllowlist` |
+| `read_doc_chunk` | External | `ReadAllowlist`; resumes inbox docs by file via SQLite read-progress |
+| `write_file` | External | `cap_std::fs::Dir` rooted at `memories/` |
+| `edit_file` | External | `cap_std::fs::Dir` rooted at `memories/` |
+| `delete_file` | External | `cap_std::fs::Dir` rooted at `memories/` |
+| `link` / `unlink` | External | `cap_std::fs::Dir`; validated edge into the link graph |
 | `web_search` | Async | Net only; no corpus mutation |
 | `web_fetch` | Async | Net + `cap_std::fs::Dir` rooted at `inbox/` |
-| `take_nap` / `start_sleep` | Sync | Lifecycle |
-| `deep_recall` | Sync | Hippocampus query |
+| `take_nap` / `start_sleep` | External | Lifecycle |
+| `deep_recall` | External | Hippocampus query |
 
-`bash`, `python`, `pip_install`, `kill_job` were dropped at the knowledge-engine pivot. The tool worker subprocess still exists in the codebase but its remote-tool enumeration is intentionally not registered — `[worker] enabled` defaults to `false`.
+The worker subprocess is registered but its remote-tool enumeration is not used; `[worker] enabled` defaults to `false`.
 
 ## Sync vs async distinction
 

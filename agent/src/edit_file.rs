@@ -12,7 +12,7 @@
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
-use crate::executor::{Tool, ToolError, ToolKind};
+use crate::executor::{Tool, ToolError};
 use crate::write_file::{ambient_atomic_write, MemoryIndexer};
 
 pub struct EditFileTool {
@@ -49,9 +49,6 @@ impl Tool for EditFileTool {
          one wholesale, use `write_file` instead. When run by the orchestrator \
          the file_path must be inside the memories/ directory; the post-edit \
          content is then re-indexed into the corpus automatically."
-    }
-    fn kind(&self) -> ToolKind {
-        ToolKind::External
     }
     fn args_schema(&self) -> Value {
         json!({

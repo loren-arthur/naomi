@@ -2,7 +2,7 @@
 
 Naomi is a personalized knowledge engine. Long-context comprehension + curation over a markdown corpus that grows with use.
 
-> **Status: knowledge-engine pivot.** Naomi was reframed from a world-acting agent into a corpus reader/writer. Qwen3-14B Q4_K_M is not a reliable agent driver at this size, but it is a competent comprehender + curator over text. The wake loop, sleep training pipeline, hippocampus, amygdala, and personality seeder are all still here — what changed is the *tool surface* the planner sees: read, write, link, fetch, search. Bash, python, and arbitrary code execution were dropped. Tier 3 idle consolidation (trace → curated memories) just landed and isn't field-tested yet.
+The planner is Qwen3-14B Q4_K_M served by llama.cpp; the corpus lives at `~/naomi/{memories,inbox}` as plain markdown; cap-std capabilities scope every write to `memories/` and every read to a configurable allowlist of roots. Three idle-consolidation tiers run when chat goes quiet (5 min): hippocampus episode labeling, training-label production, and trace → curated memory writing.
 
 ---
 
@@ -54,7 +54,7 @@ The committed `naomi-data/naomi.toml` enables planner + embedder + amygdala + tr
 
 - `[paths] workspace = "~/naomi"` — Naomi's read+write surface (`memories/`, `inbox/`). Kept separate from `data_dir` so traces and SQLite stay loren-only.
 - `[reads] allow = ["~/repo", "~/3p"]` — extra read roots beyond workspace + data_dir. Each becomes a cap-std `Dir`; the kernel refuses any escape via symlink, `..`, or race-attack file swap.
-- `[worker] enabled = false` — the in-process tool surface registers everything path-scoped, so the worker subprocess is vestigial. Defaults off; flip on only for legacy python tooling.
+- `[worker] enabled = false` — defaults off. Tools register in-process, path-scoped via cap-std. Flip on if you need a separate worker subprocess for code execution.
 
 Full schema lives in [agent/src/cfg.rs](agent/src/cfg.rs) with field-level docs.
 

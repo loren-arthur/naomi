@@ -8,11 +8,10 @@
 //! it via `read_doc_chunk`. Non-HTML payloads (PDF, plain text) are
 //! written through unchanged.
 //!
-//! Both tools are `External` — they touch the world. Filename derivation
-//! is split into a free function so it can be unit-tested without going
-//! near the network.
+//! Filename derivation is split into a free function so it can be
+//! unit-tested without going near the network.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -286,7 +285,6 @@ pub struct WebFetchTool {
     /// Capability handle rooted at the inbox directory. All writes go
     /// through this — kernel refuses any path that escapes inbox.
     inbox_root: Arc<CapDir>,
-    inbox_dir_display: PathBuf,
 }
 
 impl WebFetchTool {
@@ -305,7 +303,6 @@ impl WebFetchTool {
             http,
             corpus,
             inbox_root: Arc::new(inbox_root),
-            inbox_dir_display: inbox_dir,
         })
     }
 }
@@ -546,25 +543,6 @@ fn ext_from_content_type(ct: &str) -> &'static str {
 
 /// Resolve `child` lexically and verify it sits beneath `parent`. The file
 /// need not yet exist, so we don't go through canonicalize.
-fn ensure_within(parent: &Path, child: &Path) -> Result<(), String> {
-    let parent_components: Vec<_> = parent.components().collect();
-    let child_components: Vec<_> = child.components().collect();
-    if child_components.len() <= parent_components.len() {
-        return Err("filename does not resolve inside inbox_dir".into());
-    }
-    for (i, c) in parent_components.iter().enumerate() {
-        if child_components[i] != *c {
-            return Err("filename does not resolve inside inbox_dir".into());
-        }
-    }
-    for c in &child_components[parent_components.len()..] {
-        match c {
-            std::path::Component::Normal(_) => {}
-            _ => return Err("filename must be a normal path component".into()),
-        }
-    }
-    Ok(())
-}
 
 // ------------------------- tests -----------------------------------------
 
@@ -639,19 +617,7 @@ mod tests {
         assert_eq!(validate_filename("paper-2024.pdf").unwrap(), "paper-2024.pdf");
     }
 
-    #[test]
-    fn ensure_within_rejects_escape() {
-        let parent = Path::new("/inbox");
-        let child = Path::new("/etc/passwd");
-        assert!(ensure_within(parent, child).is_err());
-    }
 
-    #[test]
-    fn ensure_within_accepts_child() {
-        let parent = Path::new("/inbox");
-        let child = Path::new("/inbox/file.md");
-        assert!(ensure_within(parent, child).is_ok());
-    }
 
     #[test]
     fn ext_from_content_type_recognizes_pdf() {

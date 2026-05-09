@@ -105,7 +105,7 @@ function ChatBubble({ line }: { line: ChatLine }) {
         px="3"
         py="2"
         style={{
-          maxWidth: "75%",
+          maxWidth: "min(85%, 720px)",
           background: isUser ? "var(--accent-9)" : "var(--gray-3)",
           color: isUser ? "var(--accent-contrast)" : "var(--gray-12)",
           borderRadius: 12,
