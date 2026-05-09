@@ -52,27 +52,41 @@ ToolDef {
 }
 
 enum ToolKind {
-    External,    // mutates world; result triggers new cycle; amygdala-gated on candidate
-    Internal,    // synchronous helper inside planner step; no cycle, no gating on return
+    Sync,        // dispatched in-cycle; result lands in WM but doesn't open a new cycle
+    Async,       // dispatched via JobRegistry; returns JobId immediately, result re-enters
+                 // as a tool_result observation on a later cycle
 }
 ```
 
-External tools include: file ops (read/write/list with sandboxing), shell exec (sandboxed), HTTP fetch, message-send. Internal tools include the cognitive helpers (`predict_outcome`, `deep_recall`, etc.) when added.
+**Currently registered tool surface** (knowledge-engine setup; see [agent/src/main.rs](../../agent/src/main.rs)):
 
-## Internal vs external distinction
+| Tool | Kind | Scope / capability |
+|---|---|---|
+| `read_file` | Sync | `ReadAllowlist` (one cap-std `Dir` per allowed root) |
+| `list_files` | Sync | `ReadAllowlist` |
+| `read_doc_chunk` | Sync | `ReadAllowlist`; resumes inbox docs by file via SQLite read-progress |
+| `write_file` | Sync | `cap_std::fs::Dir` rooted at `memories/` |
+| `edit_file` | Sync | `cap_std::fs::Dir` rooted at `memories/` |
+| `delete_file` | Sync | `cap_std::fs::Dir` rooted at `memories/` |
+| `link` / `unlink` | Sync | `cap_std::fs::Dir`; validated edge into the link graph |
+| `web_search` | Async | Net only; no corpus mutation |
+| `web_fetch` | Async | Net + `cap_std::fs::Dir` rooted at `inbox/` |
+| `take_nap` / `start_sleep` | Sync | Lifecycle |
+| `deep_recall` | Sync | Hippocampus query |
+
+`bash`, `python`, `pip_install`, `kill_job` were dropped at the knowledge-engine pivot. The tool worker subprocess still exists in the codebase but its remote-tool enumeration is intentionally not registered — `[worker] enabled` defaults to `false`.
+
+## Sync vs async distinction
 
 The `kind` flag determines lifecycle:
-- **External:** `ExecutorResult` becomes next cycle's `Observation`. Amygdala fires on the result. Subject to candidate-step gating before dispatch.
-- **Internal:** Synchronous return to the planner mid-step. No new cycle. Not gated on return (gated only at the next external candidate downstream).
+- **Sync:** the cycle dispatches in-thread. The result lands in WM and (if the plan is exhausted and we're under the re-engagement cap) the planner re-engages so it can react to its own tool output without waiting for the user. Up to `MAX_PLANNER_REENGAGE = 3` consecutive re-engagements per cycle.
+- **Async:** dispatch returns a JobId immediately, the cycle ends, and the result re-enters as a `tool_result` observation through `ToolResultSensor` on a later cycle — naturally waking the planner.
 
 ## Sandboxing
 
-Shell exec and file ops run sandboxed by default:
-- `bwrap` (Linux) or equivalent for filesystem isolation.
-- Allowlist of paths the tool can touch.
-- No raw filesystem write outside an explicit working directory.
+Cap-std capabilities at construction time, not lexical post-checks. Each write-side tool holds a `cap_std::fs::Dir` rooted at the directory it's allowed to mutate; each read-side tool holds a `ReadAllowlist` (a vec of `cap_std::fs::Dir` handles, one per allowed root). The kernel refuses any path that escapes — `..` traversal, symlinks pointing out, absolute paths, race-attack swaps. There is no `bwrap` and no per-tool allowlist string-matching.
 
-The amygdala soft-interrupt is the calibration layer; the sandbox is the floor. Different concerns.
+The amygdala soft-interrupt is the calibration layer; cap-std is the floor.
 
 ## Permission model for destructive actions
 

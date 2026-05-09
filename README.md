@@ -1,14 +1,14 @@
 # Naomi
 
-A long-lived personal agent built around a single self-improving loop.
+Naomi is a personalized knowledge engine. Long-context comprehension + curation over a markdown corpus that grows with use.
 
-> **Status: runnable.** Wake loop is live: orchestrator + amygdala + planner + trainer + TUI + nap continuity + hippocampus writes + startup recovery + personality seeder, all driven by a single binary that supervises the planner and amygdala as child processes. Sleep training pipeline is in flight separately. The architecture in this README and [docs/](docs/) is the design map; what's built is summarized in **Quick start** below.
+> **Status: knowledge-engine pivot.** Naomi was reframed from a world-acting agent into a corpus reader/writer. Qwen3-14B Q4_K_M is not a reliable agent driver at this size, but it is a competent comprehender + curator over text. The wake loop, sleep training pipeline, hippocampus, amygdala, and personality seeder are all still here — what changed is the *tool surface* the planner sees: read, write, link, fetch, search. Bash, python, and arbitrary code execution were dropped. Tier 3 idle consolidation (trace → curated memories) just landed and isn't field-tested yet.
 
 ---
 
 ## Quick start
 
-One binary, one config file. Naomi spawns the planner and amygdala itself, stops the planner before sleep-time training so the LoRA can claim the GPU, and brings it back after.
+One binary, one config file. Naomi spawns the planner, embedder, and amygdala itself, stops them before sleep-time training so the LoRA can claim the GPU, and brings them back after.
 
 **Set up once** (Rust workspace + three Python venvs):
 
@@ -22,7 +22,7 @@ python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 deactivate && cd ../..
 
-# 3. Planner (llama.cpp serving Qwen3-14B Q4_K_M):
+# 3. Planner + embedder (llama.cpp serving Qwen3-14B Q4_K_M and bge-m3):
 uv venv ~/.naomi/vllm-venv --python 3.12
 source ~/.naomi/vllm-venv/bin/activate
 CMAKE_ARGS="-DGGML_CUDA=on" uv pip install 'llama-cpp-python[server]' huggingface-hub
@@ -41,16 +41,22 @@ pip install -e ".[dev]"
 deactivate && cd ../..
 ```
 
-The first run also fetches the Qwen3-14B Q4_K_M GGUF (~9GB) from `Qwen/Qwen3-14B-GGUF` into `~/.naomi/models/` — naomi's planner supervisor will download it on its own if missing.
+The first run fetches `Qwen3-14B-Q4_K_M.gguf` (~9 GB) and `bge-m3-Q8_0.gguf` (~600 MB) into `~/.naomi/models/` if missing.
 
 **Configure** (one TOML, in your data dir):
 
 ```bash
 mkdir -p naomi-data
-cp naomi-data/naomi.toml naomi-data/naomi.toml.bak 2>/dev/null  # if you already have one
+# Starter is auto-written on first run if no naomi.toml exists.
 ```
 
-If `naomi-data/naomi.toml` doesn't exist, the binary writes a starter on first run. The starter committed alongside this README enables planner + amygdala + trainer + TUI; flip `enabled` / `manage` flags to suit. See [agent/src/cfg.rs](agent/src/cfg.rs) for the full schema.
+The committed `naomi-data/naomi.toml` enables planner + embedder + amygdala + trainer with `manage = true` and points the planner at `n_ctx = 16384` with `kv_quant = "q8_0"`. New sections to know about:
+
+- `[paths] workspace = "~/naomi"` — Naomi's read+write surface (`memories/`, `inbox/`). Kept separate from `data_dir` so traces and SQLite stay loren-only.
+- `[reads] allow = ["~/repo", "~/3p"]` — extra read roots beyond workspace + data_dir. Each becomes a cap-std `Dir`; the kernel refuses any escape via symlink, `..`, or race-attack file swap.
+- `[worker] enabled = false` — the in-process tool surface registers everything path-scoped, so the worker subprocess is vestigial. Defaults off; flip on only for legacy python tooling.
+
+Full schema lives in [agent/src/cfg.rs](agent/src/cfg.rs) with field-level docs.
 
 **Run it** (one terminal):
 
@@ -58,9 +64,9 @@ If `naomi-data/naomi.toml` doesn't exist, the binary writes a starter on first r
 ./target/release/naomi --data-dir ./naomi-data
 ```
 
-Hit `Esc` or `Ctrl+C` in the TUI to exit. Naomi tears down its managed children on shutdown. Trace lands in `./naomi-data/events/`.
+Hit `Esc` or `Ctrl+C` in the TUI to exit. Trace lands in `./naomi-data/events/`; memories grow under `~/naomi/memories/`.
 
-**Seed a personality once** (after naomi is running, so the planner is up):
+**Seed a personality once** (after naomi is up):
 
 ```bash
 cd services/personality-seed && source .venv/bin/activate
@@ -72,151 +78,123 @@ naomi-seed-personality \
   --planner-model Qwen/Qwen3-14B
 ```
 
-Naomi's "first boot" timestamp is the `timestamp_wall` of the first event in your earliest trace file — `head -1 naomi-data/events/<earliest>.jsonl` and read `.timestamp_wall`. Or pick a fresh moment, nuke `naomi-data/`, and let the next run write the canonical first event.
-
 **Sanity check without GPU:** set every `enabled` to `false` in `naomi.toml` and re-run — the loop runs end-to-end against in-process stubs (zero servers, no model load).
 
-**Detail docs:**
-- [agent/src/cfg.rs](agent/src/cfg.rs) — `naomi.toml` schema (every field documented inline)
-- [services/amygdala/README.md](services/amygdala/README.md) — RWKV-7 trunk + heads + RND online training, env config
-- [services/personality-seed/README.md](services/personality-seed/README.md) — natal chart + synthesis details
-
 ---
 
-## Technical thesis
-
-Naomi binds three things that are usually separate — **reinforcement learning, context management, and retrieval-augmented generation** — into one shared training loop.
-
-Each piece exists today in isolation:
-- **RL for agents** (RLHF, agent fine-tuning) — typically with static context and retrieval.
-- **Context management** (MemGPT, summarization) — typically with hand-written eviction policies, no learning.
-- **RAG** (vector search, embedding indexes) — typically with no signal back about whether retrievals helped.
-
-The reason these aren't typically bound is that the training signal doesn't naturally cross the boundaries. RL doesn't know what was retrieved, retrieval doesn't know if it helped, eviction doesn't know if we needed what we dropped. **Naomi's substrate is an append-only trace that records every component's wake-time output alongside the eventual outcome.** A nightly reflection pass over that trace produces training labels for every component at once:
-
-- Salience model (amygdala) — labels for what was actually important
-- Retrieval re-ranker (RAG) — labels for which surfaced items helped
-- Context-eviction policy — labels for what was dropped that was later needed
-- Planner DPO — preference pairs from the planner's own retrospective judgment
-
-One pass, four training streams. The bet: an agent whose retrieval, eviction, salience, and policy all improve from the *same shared signal* compounds faster than any of them improving alone.
-
-The biological framing (amygdala, hippocampus, sleep cycles) is architectural scaffolding, not the technical justification — the brain solves this integration problem in nature, so the mapping is a working blueprint. The justification stands on its own.
-
----
-
-## What this gets a user
-
-- **Personalization that compounds.** RLHF calibrates to humans-on-average; naomi calibrates to *you* because every correction is a labeled training example.
-- **Correction → weights, not correction → memory.** When you teach naomi how you like to work, the lesson updates the underlying model. No more hoping the right note got saved in a memory file.
-- **Photographic memory.** Every conversation, every action, every observation preserved at full fidelity. "What did I say two weeks ago about X?" returns the exact transcript.
-- **Self-supervised practice.** Naomi can read books, work leetcode problems, take graded comprehension tests — any structured practice produces dense, labeled training data without a human in the loop.
-
----
-
-## Architecture in one picture
+## Architecture
 
 ```
-WAKE
-                  ┌──────────────┐
-   sensors ───────► thalamus     │
-                  │ (route+gain) │
-                  └──────┬───────┘
-                         │
-              ┌──────────┴────────┐
-              ▼                   ▼
-       hippocampus         amygdala (on input,
-       (auto-retrieve)      reads working memory,
-        → Tier 2)           emits valence + arousal
-              │                   │
-              └──────────┬────────┘
-                         ▼
-                    planner
-        (proposes candidates with expected outcomes)
-                         │
-                         ▼
-                amygdala (per candidate)
-                         │
-              interrupt → planner retries (capped),
-                          or commit
-                         │
-                         ▼
-                    executor
-                  (external action)
-                         │
-                         ▼
-              ExecutorResult ⟶ next cycle's Observation
-                         │
-                         ▼
-              All events ⟶⟶⟶ TRACE (append-only,
-                                photographic, links
-                                via cycle_id + parent_id)
-
-                         ║
-                         ║  context_pressure rises
-                         ▼
-
-OFFLINE                                       NAP
-   SLEEP (full)                               (light)
-   ───                                        ───
-   reflection (planner reads trace            compact conversation,
-   batches with hindsight) →                  collapse old outcomes,
-     outcome labels                           persist writes,
-     schema seeds                             refresh index;
-     skill seeds                              no training
-     planner self-preferences
-   direct labelers (mechanical truth)
-   multi-head training
-   schema integration / skill curation
-   salience decay
-   hippocampus archival (TTL → cold storage,
-                         full fidelity preserved)
-   validate → deploy → wake
+sensors ──► cycle ──► fan_out_retrieval ──► amygdala readout ──► planner
+                       (hippo + corpus       (per-obs Δ                │
+                        blended into                      )            │
+                        wm.retrieved)                                  ▼
+                                                              multi-step plan
+                                                                       │
+                                                                       ▼
+                                                                  tools dispatch
+                                                                  (cap-std-protected
+                                                                   file IO + research)
+                                                                       │
+                          ┌────────────────────────────────────────────┤
+                          ▼                                            ▼
+                trace + corpus/episodes                     planner re-engages
+                                                            (up to 3x for sync
+                                                             sync results)
+        idle 5min later
+              │
+              ▼
+        consolidation (Tier 1: hippo labels;
+                       Tier 2: reflection labels for sleep training;
+                       Tier 3: trace → memories via planner)
 ```
 
----
+The wake loop is one cycle per polled observation bundle. After the planner emits a multi-step plan it drains synchronously; if every step was sync, the planner re-engages (capped at 3) so it can react to its own tool output without waiting for the user. Async tools (`web_search`, `web_fetch`) return a JobId immediately; their result lands as a `tool_result` observation on a later cycle.
 
-## Three-tier memory
+`<think>` blocks are stripped from the planner's free-text before tool-call parsing, so chain-of-thought stays in the trace but doesn't leak into `<tool_call>` JSON.
 
-| Tier | Contents | In planner context? |
-|---|---|---|
-| 1 | Recent conversation, active plan, recent outcomes, planner notes | always |
-| 2 | Promoted retrievals (sticky, decay-managed, valence-weighted) | always until evicted |
-| 3 | Hippocampus full store (photographic, semantic-search) | only via explicit retrieval; results promote to Tier 2 |
-
-Photographic = no episode is ever destroyed by archival. Hot/cold split is a retrieval optimization. SHY (when added) decays *retrieval salience*, not content. Explicit content destruction is reserved for a future user-invoked forget tool.
+Detail in [docs/wake/overview.md](docs/wake/overview.md) and [docs/sleep/overview.md](docs/sleep/overview.md).
 
 ---
 
-## Two offline modes
+## Three-layer storage
 
-| Mode | Duration | Triggered by | Does |
+| Layer | Lives at | Owns | Naomi can write? |
 |---|---|---|---|
-| **Nap** | minutes | `context_pressure ∈ [0.7, 0.95)` or idle | Compact conversation buffer, persist writes, refresh index. **No training.** |
-| **Sleep** | hours | `context_pressure > 0.95`, idle threshold, schedule, explicit | Reflection, multi-head training, schema/skill consolidation, hippocampus archival, validate, deploy. |
+| **Workspace** | `~/naomi/` (configurable) | `memories/*.md` (frontmatter + body), `inbox/*` (fetched docs) | Yes, scoped by cap-std capability |
+| **Data dir** | `./naomi-data/` | `events/*.jsonl` (trace), `episodes/*.jsonl` (RL tuples), `state/index.db` (SQLite), `checkpoints/`, `prompts/` | No (read-only via the read allowlist) |
+| **In-memory** | RAM | `petgraph::DiGraph` link mirror loaded from SQLite at startup; powers personalized PageRank during retrieval | n/a |
 
-Both are managed by the scheduler; both are tracked through the same `mode` channel on the neuromod bus.
+The SQLite index (`state/index.db`) holds embeddings, the link mirror built from memory frontmatter, node metadata, episode index, and inbox read-progress. It is rebuildable from disk except for read-progress and source URLs, which are acceptable losses on corruption. See [corpus/src/lib.rs](corpus/src/lib.rs).
+
+---
+
+## Tool surface
+
+| Tool | Kind | Scope |
+|---|---|---|
+| `read_file` | sync | read allowlist (workspace + data_dir + `[reads] allow`) |
+| `list_files` | sync | read allowlist |
+| `read_doc_chunk` | sync | read allowlist; resumes inbox docs by file via SQLite read-progress |
+| `write_file` | sync | cap-std `Dir` rooted at `memories/` |
+| `edit_file` | sync | cap-std `Dir` rooted at `memories/` |
+| `delete_file` | sync | cap-std `Dir` rooted at `memories/` |
+| `link` | sync | cap-std `Dir`; validated edge into the link graph |
+| `unlink` | sync | cap-std `Dir`; removes the edge |
+| `web_search` | async | net only; no corpus mutation |
+| `web_fetch` | async | net + cap-std `Dir` rooted at `inbox/` |
+| `take_nap` | sync | lifecycle |
+| `start_sleep` | sync | lifecycle |
+| `deep_recall` | sync | hippocampus query |
+
+Bash, python, pip_install, and arbitrary-code execution are no longer registered.
+
+---
+
+## Safety guardrails
+
+The planner cannot escape its sandbox by accident or via prompt injection at the tool layer.
+
+- **Writes**: every memory-mutating tool holds a `cap_std::fs::Dir` rooted at `memories_dir`. `..` traversal, symlinks pointing out, absolute paths, and path-swap races all fail at the syscall level. Lexical normalization isn't load-bearing — the kernel does the work. See [agent/src/write_file.rs](agent/src/write_file.rs).
+- **Reads**: `read_file` / `list_files` / `read_doc_chunk` go through `ReadAllowlist`, which holds one `cap_std::fs::Dir` per allowed root. Defaults: workspace, data_dir, `~/repo`, `~/3p`. Adding `~/.ssh` requires explicit user opt-in via `[reads] allow`. See [agent/src/read_allowlist.rs](agent/src/read_allowlist.rs).
+- **Symlink-escape resistance**: tested directly — symlinks pointing outside the cap-std root return EPERM at open() time. Tests live alongside the cap-std-using tools.
+- **No shell**: bash/python/pip are not registered. Knowledge-engine work doesn't need them; removing them removes a sandbox-escape attack surface.
+
+---
+
+## Three-tier consolidation
+
+Idle consolidation runs at most once per idle window (5 min after the most recent chat input by default). Each tier is interruptible: a chat line pings `wake_notify`, the in-flight pass drops, and the human's input is processed in the very next cycle.
+
+| Tier | What it does | Where it writes | Field-tested? |
+|---|---|---|---|
+| **Tier 1** | Hippocampus labeling: refined episode summaries, tags, entities, relations | `events/*.jsonl` (HippoConsolidation) + the hippocampus index | Yes |
+| **Tier 2** | Reflection labels: planner-as-judge produces OutcomeLabel + PlannerPreference + JudgmentDivergence over cycles old enough to have hindsight | `events/*.jsonl` (Reflection) | Yes |
+| **Tier 3** | Memory consolidation: heuristic walks the trace into "interesting windows" (thread-grouped, peak salience ≥ 0.15, capped at 3 per pass), then planner is asked to write/edit/link 0–3 memories per window | `~/naomi/memories/*.md` via the same cap-std + corpus-indexer path the wake cycle uses | **No — landed today** |
+
+Tier 3's window-selection floor (`SALIENCE_FLOOR = 0.15`) is a handcrafted heuristic — a known training target, not a permanent fixture. See [agent/src/consolidation.rs](agent/src/consolidation.rs).
+
+Sleep is the heavy variant: full reflection over batches with hindsight, planner DPO + amygdala head training, salience decay, deploy. See [docs/sleep/overview.md](docs/sleep/overview.md).
 
 ---
 
 ## Cross-cutting principles
 
-1. **Cycle boundary = external action only.** Internal cognitive tool calls are synchronous helpers within a planning step.
-2. **Amygdala is a soft interrupt, never a veto.** The planner can override; the override is itself training data.
-3. **Future cognition slots in as tools, not stages.** OFC, vmPFC, cerebellum, ACC, deep recall are added as planner-callable tools — capability grows by extending the tool set, not by re-wiring the loop.
-4. **Working memory is first-class shared state**, including conversation history. Multiple components read it.
-5. **Photographic hippocampus.** Content is forever; only retrieval salience decays.
-6. **Per-component RL.** Every component that emits a prediction or score is a training target — the trace records each so sleep can compute losses.
-7. **Discrete training only.** All weight updates happen at sleep. No online learning.
-8. **Deploy gate.** New weights ship only if they pass a held-out eval; otherwise rollback.
-9. **All numerical values are tunable.** Architecture is committed at the structure level, not the parameter level.
+1. **One loop, no special cases.** New capabilities slot in as sensors and tools. There are no modes, no stages, no "research mode" or "study mode". The wake loop covers everything.
+2. **Cap-std at the tool surface, not lexical checks.** The kernel enforces what's writable and what's readable.
+3. **Photographic trace.** Every observation, planner emission, tool call, and result is preserved at full fidelity in `events/*.jsonl`. Episodes are mirrored to `corpus/episodes/*.jsonl` for fast random-access RL training.
+4. **Per-component RL.** The amygdala (full-param trunk) and the planner (LoRA) are both training targets. Sleep computes losses against trace-recorded predictions.
+5. **Discrete training only.** All weight updates happen at sleep. No online learning during wake (RND novelty is the one scalar exception, since it's online by design).
+6. **No deploy gate.** Sleep deploys unconditionally — the goal is individuality, not benchmark wins. Rollback is reserved for crashes.
+7. **All numerical values are tunable.** See [docs/tunables.md](docs/tunables.md).
 
 ---
 
 ## Document map
 
 ### Foundations
-- [docs/brain.md](docs/brain.md) — neuroscience research; vocabulary anchor; not normative
+- [docs/brain.md](docs/brain.md) — neuroscience reference; vocabulary anchor; not normative
+- [docs/local_stack.md](docs/local_stack.md) — model + quantization + GPU footprint on the laptop
 - [docs/tunables.md](docs/tunables.md) — every numerical parameter with starting guesses
 
 ### Wake (start with overview)
@@ -225,7 +203,6 @@ Both are managed by the scheduler; both are tracked through the same `mode` chan
 - [docs/wake/working_memory.md](docs/wake/working_memory.md)
 - [docs/wake/neuromodulator_bus.md](docs/wake/neuromodulator_bus.md)
 - [docs/wake/sensor.md](docs/wake/sensor.md)
-- [docs/wake/thalamus.md](docs/wake/thalamus.md)
 - [docs/wake/amygdala.md](docs/wake/amygdala.md)
 - [docs/wake/hippocampus.md](docs/wake/hippocampus.md)
 - [docs/wake/planner.md](docs/wake/planner.md)
@@ -233,28 +210,10 @@ Both are managed by the scheduler; both are tracked through the same `mode` chan
 
 ### Sleep (start with overview)
 - [docs/sleep/overview.md](docs/sleep/overview.md)
-- [docs/sleep/scheduler.md](docs/sleep/scheduler.md)
-- [docs/sleep/replay_buffer.md](docs/sleep/replay_buffer.md)
 - [docs/sleep/reflection.md](docs/sleep/reflection.md) — planner-as-reflector; biggest piece
-- [docs/sleep/direct_labelers.md](docs/sleep/direct_labelers.md)
 - [docs/sleep/multi_head_trainer.md](docs/sleep/multi_head_trainer.md)
-- [docs/sleep/hippocampus_archiver.md](docs/sleep/hippocampus_archiver.md)
-- [docs/sleep/nap.md](docs/sleep/nap.md)
-- [docs/sleep/semantic_store.md](docs/sleep/semantic_store.md)
-- [docs/sleep/skill_library.md](docs/sleep/skill_library.md)
 - [docs/sleep/shy_pruner.md](docs/sleep/shy_pruner.md)
-
----
-
-## Distinguishing from prior art
-
-| Project | What it nailed | What it missed (relative to naomi) |
-|---|---|---|
-| MemGPT / Letta | Tiered memory + paging | No learning; tiers are static, evictions heuristic |
-| Voyager | Growable skill library | No consolidation, no learning over retrieval, no cross-component signal |
-| Generative Agents | Reflection as a labeling mechanism | Single-tier memory, no per-component RL, no outcome-driven training |
-| RLHF agents | Policy improvement | Static context/RAG; reward signal doesn't reach memory or retrieval |
-| **Naomi** | All four wired through one trace + one offline reflector | (TBD; this is the bet) |
+- [docs/sleep/nap.md](docs/sleep/nap.md)
 
 ---
 
@@ -263,8 +222,10 @@ Both are managed by the scheduler; both are tracked through the same `mode` chan
 ```
 naomi/
 ├── README.md                  ← this file
-├── agent/                     ← wake binary + supervisor + cycle + sleep
+├── agent/                     ← wake binary, cycle, pump, tools, consolidation
 ├── orchestrator/              ← thin re-export crate that ships the `naomi` bin
+├── corpus/                    ← knowledge-engine storage (memories, inbox, episodes,
+│                                 SQLite index, link graph, retrieval)
 ├── inference/                 ← planner / embedder / amygdala client traits
 ├── trace/                     ← append-only event store
 ├── services/
@@ -274,13 +235,25 @@ naomi/
 ├── naomi-data/
 │   ├── naomi.toml             ← single config file (schema in agent/src/cfg.rs)
 │   ├── events/                ← trace JSONL
+│   ├── episodes/              ← episode JSONL (RL training tuples)
+│   ├── state/                 ← SQLite index, last_consolidation.txt stamp
 │   ├── checkpoints/           ← amygdala session snapshots
-│   └── prompts/               ← editable planner prompts (incl. personality.txt)
+│   └── prompts/               ← editable planner prompts (system_core.txt,
+│                                 personality.txt, goals.txt, tool_*.txt,
+│                                 system_consolidation.txt)
 └── docs/
-    ├── brain.md               ← neuroscience reference (~4500 words)
+    ├── brain.md               ← neuroscience reference
+    ├── local_stack.md         ← runtime topology
     ├── tunables.md            ← parameter list
     ├── wake/                  ← component / infra docs
     └── sleep/                 ← component / infra docs
 ```
 
 ---
+
+## Deferred
+
+- End-of-doc consolidation trigger (currently only idle + nap).
+- WM eviction tuning (the current per-cycle decay is conservative).
+- Sharper system prompts (planner + consolidation; both are first drafts).
+- HNSW / sqlite-vss when the embedding row count crosses ~50k (current retrieval is a linear cosine scan).

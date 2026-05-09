@@ -47,6 +47,12 @@ struct RetrievedSlot {
 
 No IDs, no timestamps in the struct. The trace has those if anything ever needs them. WM holds content the planner reads and a single private score the orchestrator uses to evict.
 
+`retrieved` is fed by **both** retrieval paths during `fan_out_retrieval`:
+- Hippocampus episode hits (top-K via cheap baseline retrieval).
+- Corpus memory hits (top-K from `Corpus::retrieve` — cosine similarity blended with personalized PageRank over the link graph; trace and inbox kinds are filtered out for v1, only memories surface inline).
+
+Both land in the same `Vec<RetrievedSlot>` and render together under the planner's `## retrieved` block. The corpus path goes through `WorkingMemory::set_corpus_retrieval`, called from `cycle::fan_out_retrieval`. Memory bodies are truncated to ~800 bytes with a `# memory: <node_id> (sim=..., pr=...)` header so the planner sees attribution alongside content.
+
 ## The plan
 
 The active plan is a structured `Plan` object: a goal, a list of steps, and a cursor pointing at the next step to execute. Each step carries the action, its reason (why this step toward the goal), and an expected outcome.

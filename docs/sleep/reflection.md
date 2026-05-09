@@ -15,6 +15,8 @@ Same model as wake-time planning, in a different prompt template. Biologically P
 
 Schema extraction and skill seeding are **not** run in v1. If they revive, they layer on as additional output streams from this same component.
 
+> **Note (Tier 3 just landed):** alongside the labeling streams above, idle/nap now also runs a third tier — [agent/src/consolidation.rs](../../agent/src/consolidation.rs) — that asks the planner to write/edit/link 0–3 memories under `~/naomi/memories/` per "interesting window" of recent trace. Same model, different prompt template (`system_consolidation.txt`), different tool surface (`write_file`, `edit_file`, `link`, `unlink`, `delete_file`). It does not produce labels — it produces curated long-term memory. See [overview.md](overview.md) for how the three tiers chain.
+
 ## Inputs
 
 - A `Batch` from the replay buffer: `BATCH_SIZE_PRIMARY` primary episode(s) + `BATCH_SIZE_CONTEXT` context episodes.

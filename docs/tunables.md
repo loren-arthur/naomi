@@ -110,6 +110,40 @@ No deploy gate, no held-out eval set in v1. New weights deploy unconditionally �
 |---|---|---|
 | `AROUSAL_BASELINE` | 1.0 | Reset target for `arousal` (also defined under Neuromod bus) |
 
+## Paths and IO scope ([../agent/src/cfg.rs](../agent/src/cfg.rs))
+
+Config-file knobs that shape Naomi's filesystem reach. All `~`-prefixed values are expanded against `$HOME`.
+
+| Parameter | Starting value | Effect |
+|---|---|---|
+| `[paths] workspace` | `~/naomi` | Where naomi's read+write surface lives. `memories/` and `inbox/` hang off this. Held as a `cap_std::fs::Dir` capability — kernel refuses any escape via `..`, symlinks, or path swap |
+| `[reads] allow` | `["~/repo", "~/3p"]` | Extra read roots beyond the always-implicit workspace + data_dir. Each is opened as a separate `cap_std::fs::Dir`. Non-existent roots are skipped at boot (info log) rather than fail startup |
+
+## Worker subprocess ([../agent/src/cfg.rs](../agent/src/cfg.rs))
+
+| Parameter | Starting value | Effect |
+|---|---|---|
+| `[worker] enabled` | `false` | Whether to spawn the legacy tool worker subprocess. The knowledge-engine tool surface registers everything in-process (cap-std-protected), so the worker is vestigial. Set `true` only for legacy python tooling |
+| `[worker] run_as` | unset | Unix user the worker drops to via `sudo -n -u <user>` when spawned. No effect when `enabled = false` |
+
+## Planner serving ([../agent/src/cfg.rs](../agent/src/cfg.rs))
+
+| Parameter | Starting value | Effect |
+|---|---|---|
+| `[planner] n_ctx` | `16384` | llama.cpp `--n_ctx`. Hard wall on prompt + output tokens. KV scales linearly |
+| `[planner] kv_quant` | `"q8_0"` | KV cache element type. `q8_0` halves KV memory vs fp16 default and auto-enables `--flash_attn true` (required for quantized KV) |
+| `[embedder] n_ctx` | `8192` | bge-m3's max input; no benefit going higher |
+
+## Idle consolidation (Tier 3) ([../agent/src/consolidation.rs](../agent/src/consolidation.rs))
+
+| Parameter | Starting value | Notes |
+|---|---|---|
+| `MAX_WINDOW_RENDER_CHARS` | `3000` | Cap on rendered trace per window. Holds the prompt under a 16K context with system prompt + tool defs + reply budget |
+| `SALIENCE_FLOOR` | `0.15` | Minimum `\|valence\|` or `arousal` in any cycle for a window to be consolidated. Handcrafted heuristic — known training target |
+| `MAX_WINDOWS_PER_PASS` | `3` | Bounds planner cost on a long backlog |
+| `idle_consolidation_interval_ms` | 5 min | Idle window after the last chat input before consolidation fires |
+| Allowed tools | `write_file`, `edit_file`, `delete_file`, `link`, `unlink` | Tier 3 deliberately doesn't expose research / lifecycle tools |
+
 ## Calibration approach
 
 1. **Bootstrap with starting guesses.** Don't block on calibration; ship and observe.

@@ -32,10 +32,11 @@ The wake path has no cloud dependency. The sleep path has no cloud dependency un
 |---|---|
 | Base | Qwen3-14B (Apache 2.0) |
 | Quantization | Q4_K_M (GGUF) |
-| Engine | llama.cpp |
+| Engine | llama.cpp (server) |
 | Adapters | QLoRA, rank 16-64 |
-| Decode rate | ~20-25 tok/s @ 8K context |
-| Footprint | ~10-12 GB (base + KV + adapter) |
+| Context | `n_ctx = 16384` (production); `kv_quant = "q8_0"` halves KV memory and auto-enables `--flash_attn true` |
+| Decode rate | ~20-25 tok/s @ 16K context |
+| Footprint | ~12.3 GB (base + KV q8_0 @ 16K + adapter) |
 
 Q4_K_M is the floor for an agent emitting structured outputs. Below Q4 the tool-call schema reliability degrades; above Q4 the marginal quality is not worth the VRAM.
 
@@ -132,22 +133,26 @@ These are not load-bearing; the local stack runs without them.
 
 ## Capacity envelope
 
+Production config: `n_ctx = 16384`, `kv_quant = "q8_0"`, `[worker] enabled = false`.
+The q8_0 KV cache halves the planner's KV memory at 16K and auto-enables `--flash_attn true` (required for quantized KV cache on llama.cpp). At fp16 KV the 16K configuration leaves ~20 MB of headroom on a 16 GB 4090, which is not enough for the amygdala's chunk_rwkv7 forward-pass workspace (~40 MB) — q8_0 frees ~600 MB and is the default for that reason.
+
 | Workload | Footprint | Headroom |
 |---|---|---|
-| Wake inference (planner + KV + adapter + amygdala trunk + hippo embedder + activations) | ~12-14 GB | 2-4 GB |
-| Sleep QLoRA SFT/DPO on 14B (Unsloth) | ~12-14 GB | 2-4 GB |
-| Sleep amygdala trunk fine-tune + RND/heads training | <2 GB | comfortable |
+| Wake inference (planner + KV q8_0 @ 16K + amygdala trunk + bge-m3 embedder + activations) | ~12-13 GB | ~3 GB free |
+| Sleep QLoRA SFT/DPO on 14B (Unsloth) — planner + embedder paused | ~12-14 GB | 2-4 GB |
+| Sleep amygdala trunk fine-tune (full-param) + RND/heads training | <2 GB | comfortable |
 | Predictor-head training | <2 GB | comfortable |
 
-Resident wake-time budget breakdown:
+Resident wake-time budget breakdown (q8_0 KV @ 16K context):
 
 | Component | VRAM |
 |---|---|
-| Planner Qwen3-14B Q4_K_M + KV + LoRA | ~10-12 GB |
-| Amygdala SSM trunk (Q8) + RND + heads | ~200-260 MB |
-| Hippocampus embedder (Q8) | ~350 MB |
-| Working buffer / activations | ~0.5-1 GB |
-| **Total** | **~12-14 GB** |
+| Planner Qwen3-14B Q4_K_M + KV (q8_0 @ 16K) + LoRA | ~12.3 GB |
+| Amygdala SSM trunk (Q8) + RND + heads | ~2.1 GB |
+| Hippocampus embedder (bge-m3 Q8) | ~0.6 GB |
+| **Resident total** | **~15.0 GB**; ~3 GB free as activation/working buffer headroom on the 16 GB 4090 |
+
+Pushing the planner to 32K @ q8_0 KV (~1.3 GB more KV) requires evicting the embedder during planner ticks — borderline at 16 GB. 64K @ q8_0 is reachable only with the embedder removed from VRAM during inference.
 
 The envelope shifts when:
 
@@ -161,6 +166,9 @@ The envelope shifts when:
 |---|---|---|
 | `PLANNER_BASE` | `Qwen3-14B` | The model identity itself; swap via distillation |
 | `PLANNER_QUANT` | `Q4_K_M` | Quality / VRAM / structured-output reliability |
+| `[planner] n_ctx` | `16384` | Context wall; KV scales linearly |
+| `[planner] kv_quant` | `q8_0` | Halves KV memory; auto-enables flash attention |
+| `[worker] enabled` | `false` | Knowledge engine registers all tools in-process; legacy worker subprocess off |
 | `LORA_RANK` | 16-64 | Adapter capacity; higher = closer to full-FT, more VRAM |
 | `LORA_DEPLOY_MODE` | `runtime` (daily) → `merge` (consolidation) | When to bake adapters into the base |
 | `MERGE_CADENCE` | ~quarterly | How often to consolidate the adapter chain |
