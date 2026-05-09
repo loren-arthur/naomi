@@ -4,11 +4,13 @@
 //! No wake loop, no external services. Validates that the wire path
 //! exists and round-trips the data shapes the real daemon will use.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
 use serde_json::json;
 use tempfile::tempdir;
+use tokio::sync::Notify;
 use tokio::sync::broadcast;
 use tokio::time::timeout;
 
@@ -28,7 +30,7 @@ async fn ipc_serves_events_and_accepts_input() -> Result<()> {
     let (event_tee, _) = broadcast::channel::<Event>(64);
     let trace = TraceWriter::open_with_tee(tmp.path(), 64, Some(event_tee.clone())).await?;
 
-    let (input_tx, mut sensor) = IpcSensor::channel();
+    let (input_tx, mut sensor) = IpcSensor::channel(Arc::new(Notify::new()));
     let _server = ipc::serve(
         socket.clone(),
         tmp.path().join("events"),

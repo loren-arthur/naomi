@@ -24,7 +24,7 @@ use naomi_inference::{AmygdalaTrunk, Embedder, NaomiId, Planner};
 use naomi_orchestrator::cfg::NaomiCfg;
 use naomi_orchestrator::dev_stubs::{StubAmygdala, StubEmbedder, StubPlanner};
 use naomi_orchestrator::{
-    ClockSensor, Config, DeepRecallTool, InMemoryHippocampus, JobRegistry, KillJobTool,
+    Config, DeepRecallTool, InMemoryHippocampus, JobRegistry, KillJobTool,
     LifecycleHandle, LifecycleSignal, NeuromodBus, ProcessStatusSensor, Prompts, PumpCtx,
     PythonRemoteTool, RemoteTool, Sensor, SpeechSink, StartSleepTool, StdinChat, TakeNapTool,
     TappedPlanner, Tool, ToolRegistry, ToolResultSensor, TuiBus, TuiSensor, Tunables,
@@ -355,8 +355,11 @@ async fn main() -> Result<()> {
     // 8. Sensors. TUI swaps stdin for the input-field channel; `--ipc`
     // swaps stdin for an mpsc fed by the IPC server's `POST /input`.
     let last_sleep: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+    // Shared input notify: every chat producer pings this so the pump
+    // can interrupt long-running idle work the moment a human types.
+    let wake_notify: Arc<tokio::sync::Notify> = Arc::new(tokio::sync::Notify::new());
     let (ipc_input_tx, ipc_chat_sensor) = if cli.ipc {
-        let (tx, sensor) = naomi_orchestrator::IpcSensor::channel();
+        let (tx, sensor) = naomi_orchestrator::IpcSensor::channel(wake_notify.clone());
         (Some(tx), Some(sensor))
     } else {
         (None, None)
@@ -370,9 +373,9 @@ async fn main() -> Result<()> {
                     .take_user_in_rx()
                     .await
                     .expect("user_in_rx not yet taken");
-                Box::new(TuiSensor::new(rx))
+                Box::new(TuiSensor::new(rx, wake_notify.clone()))
             }
-            None => Box::new(StdinChat::new()),
+            None => Box::new(StdinChat::new(wake_notify.clone())),
         }
     };
 
@@ -402,14 +405,10 @@ async fn main() -> Result<()> {
     }
     let mut sensors: Vec<Box<dyn Sensor>> = vec![
         chat_sensor,
-        Box::new(ClockSensor::new(
-            Duration::from_millis(config.tunables.clock_interval_ms),
-            last_sleep.clone(),
-        )),
         Box::new(ToolResultSensor::new(job_completions)),
         Box::new(ProcessStatusSensor::new(
             jobs.clone(),
-            Duration::from_millis(config.tunables.clock_interval_ms),
+            Duration::from_millis(config.tunables.process_status_interval_ms),
             config.data_dir.join("python_jobs"),
         )),
     ];
@@ -514,6 +513,7 @@ async fn main() -> Result<()> {
         sensors: &mut sensors,
         lifecycle: lifecycle.clone(),
         last_sleep: last_sleep.clone(),
+        wake_notify: wake_notify.clone(),
         tui_bus: tui_bus.clone(),
         speech_sink,
         supervisor: supervisor.as_mut(),
@@ -527,7 +527,7 @@ async fn main() -> Result<()> {
                     warn!("pump exited with error: {e}");
                 }
             }
-            res = run_tui(bus, tui_handle) => {
+            res = run_tui(bus, tui_handle, wake_notify.clone()) => {
                 if let Err(e) = res {
                     warn!("tui exited with error: {e}");
                 }

@@ -24,6 +24,7 @@
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -37,6 +38,7 @@ use futures::stream::Stream;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::net::UnixListener;
+use tokio::sync::Notify;
 use tokio::sync::{broadcast, mpsc};
 use tokio_stream::{StreamExt, wrappers::BroadcastStream};
 use tracing::{info, warn};
@@ -53,15 +55,40 @@ pub struct IpcSensor {
 }
 
 impl IpcSensor {
-    pub fn channel() -> (mpsc::Sender<String>, Self) {
+    /// Build an IpcSensor and the producer-side `mpsc::Sender`. The HTTP
+    /// `POST /input` handler that owns the sender pings `wake_notify`
+    /// after every successful send so the pump can interrupt
+    /// background work the moment a human posts input.
+    pub fn channel(wake_notify: Arc<Notify>) -> (NotifyingInputSender, Self) {
         let (tx, rx) = mpsc::channel(64);
         (
-            tx,
+            NotifyingInputSender {
+                tx,
+                wake_notify,
+            },
             Self {
                 rx,
                 closed: false,
             },
         )
+    }
+}
+
+/// Wraps the IPC input `mpsc::Sender` so every successful send also pings
+/// the shared `wake_notify`. The HTTP `POST /input` handler holds one of
+/// these as its `AppState.input_tx`. Same `send` signature as the bare
+/// `mpsc::Sender` so it stays a drop-in.
+#[derive(Clone)]
+pub struct NotifyingInputSender {
+    tx: mpsc::Sender<String>,
+    wake_notify: Arc<Notify>,
+}
+
+impl NotifyingInputSender {
+    pub async fn send(&self, text: String) -> Result<(), mpsc::error::SendError<String>> {
+        self.tx.send(text).await?;
+        self.wake_notify.notify_one();
+        Ok(())
     }
 }
 
@@ -94,7 +121,7 @@ impl Sensor for IpcSensor {
 #[derive(Clone)]
 struct AppState {
     events: broadcast::Sender<Event>,
-    input_tx: mpsc::Sender<String>,
+    input_tx: NotifyingInputSender,
     /// Directory containing the per-day `*.jsonl` trace files. Used to
     /// satisfy `?backfill=N` requests on `/events`.
     events_dir: PathBuf,
@@ -130,7 +157,7 @@ async fn submit_input(
         return (axum::http::StatusCode::BAD_REQUEST, "text must be non-empty").into_response();
     }
     match state.input_tx.send(text).await {
-        Ok(()) => (axum::http::StatusCode::ACCEPTED, "queued").into_response(),
+        Ok(_) => (axum::http::StatusCode::ACCEPTED, "queued").into_response(),
         Err(_) => (
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             "input channel closed",
@@ -285,7 +312,7 @@ pub async fn serve(
     socket_path: PathBuf,
     events_dir: PathBuf,
     events: broadcast::Sender<Event>,
-    input_tx: mpsc::Sender<String>,
+    input_tx: NotifyingInputSender,
 ) -> Result<tokio::task::JoinHandle<()>> {
     if let Some(parent) = socket_path.parent() {
         tokio::fs::create_dir_all(parent)
@@ -332,7 +359,8 @@ mod tests {
 
     #[tokio::test]
     async fn ipc_sensor_passes_text_through() {
-        let (tx, mut sensor) = IpcSensor::channel();
+        let notify = Arc::new(Notify::new());
+        let (tx, mut sensor) = IpcSensor::channel(notify);
         tx.send("hello".into()).await.unwrap();
         let obs = sensor.poll().await.unwrap().expect("got observation");
         assert_eq!(obs.channel, "chat");
@@ -341,8 +369,31 @@ mod tests {
 
     #[tokio::test]
     async fn ipc_sensor_returns_none_when_empty() {
-        let (_tx, mut sensor) = IpcSensor::channel();
+        let notify = Arc::new(Notify::new());
+        let (_tx, mut sensor) = IpcSensor::channel(notify);
         let obs = sensor.poll().await.unwrap();
         assert!(obs.is_none());
+    }
+
+    #[tokio::test]
+    async fn ipc_sender_pings_wake_notify() {
+        // The pump uses this notify to interrupt long-running idle work
+        // (e.g. consolidation) the moment a human posts input. If the
+        // sender forgets to ping, that interruption never fires.
+        let notify = Arc::new(Notify::new());
+        let (tx, _sensor) = IpcSensor::channel(notify.clone());
+        // notified() before any send must hang (we race against a
+        // short timeout to assert that).
+        let pre = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            notify.notified(),
+        )
+        .await;
+        assert!(pre.is_err(), "notify should not fire before a send");
+        tx.send("hi".into()).await.unwrap();
+        // After send, notified() must complete promptly.
+        tokio::time::timeout(std::time::Duration::from_millis(50), notify.notified())
+            .await
+            .expect("notify fired after send");
     }
 }

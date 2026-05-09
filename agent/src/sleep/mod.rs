@@ -208,30 +208,85 @@ where
     J: ReflectionJudge + ?Sized,
     H: Hippocampus,
 {
+    // Sleep's reflection is the catch-up sweep: idle reflection labels
+    // cycles incrementally as they age into hindsight, and sleep just
+    // fills any holes idle missed (process restart, idle interrupted by
+    // input mid-batch, brand-new install). The filter is shared between
+    // the two so a cycle is reflected on once.
+    let stats = run_reflection_pass(
+        ReflectionPassCtx {
+            naomi_id: ctx.naomi_id,
+            data_dir: ctx.data_dir,
+            clock: ctx.clock,
+            trace: ctx.trace,
+            judge: ctx.judge,
+            tunables: ctx.tunables,
+            thread_id: ctx.thread_id,
+            personality: ctx.personality,
+            parent_cycle_id: ctx.cycle_id,
+        },
+        None,
+    )
+    .await?;
+    // Flush so downstream phases (training, SHY) see what we wrote.
+    ctx.trace.fsync().await?;
+    Ok(stats)
+}
+
+/// Inputs to the unified reflection pass. Same handful of fields the
+/// `Reflector` needs, plus the bracket cycle id so per-batch
+/// `SleepProgress` markers group correctly under either a sleep cycle
+/// or an idle bracket.
+pub struct ReflectionPassCtx<'a, J: ?Sized> {
+    pub naomi_id: NaomiId,
+    pub data_dir: &'a Path,
+    pub clock: &'a Clock,
+    pub trace: &'a TraceWriter,
+    pub judge: &'a J,
+    pub tunables: &'a Tunables,
+    pub thread_id: Option<ThreadId>,
+    pub personality: &'a str,
+    /// Parent cycle id for per-batch progress markers. Sleep passes its
+    /// `SleepCycleStart`'s cycle id; idle passes the `NapStart` bracket
+    /// id from `pump::run_idle_consolidation`.
+    pub parent_cycle_id: CycleId,
+}
+
+/// Shared reflection pass used by both sleep (catch-up sweep) and the
+/// pump's idle path (incremental labeling). Loads the trace from disk,
+/// builds episodes, filters out cycles that are too fresh to have full
+/// hindsight or already labeled, samples batches, and runs the
+/// reflector. When `interrupt` is provided, the reflector is raced
+/// against `interrupt.notified()` so a chat input pings can drop the
+/// in-flight LLM call — used by idle reflection so the user never
+/// waits on background labeling.
+///
+/// On interrupt, returns whatever stats the reflector accumulated up
+/// to the cancellation point. The trace is append-only so partially-
+/// written labels are safe to leave; the next pass will pick up the
+/// remainder.
+pub async fn run_reflection_pass<J>(
+    ctx: ReflectionPassCtx<'_, J>,
+    interrupt: Option<&tokio::sync::Notify>,
+) -> Result<reflection::ReflectionStats, SleepError>
+where
+    J: ReflectionJudge + ?Sized,
+{
     let events = replay::load_events(ctx.data_dir).await?;
-    let mode = ctx.tunables.reflection_mode;
-    // Compute the IncrementalOnly cutoff from raw events before
-    // build_episodes drops sleep-only cycles.
-    let cutoff = match mode {
-        crate::config::ReflectionMode::IncrementalOnly => {
-            replay::last_sleep_cutoff(&events)
-        }
-        crate::config::ReflectionMode::Full => None,
-    };
+    let labeled = replay::cycles_labeled_for_reflection(&events);
     let episodes_all = replay::build_episodes(events);
-    let episodes = match mode {
-        crate::config::ReflectionMode::Full => episodes_all,
-        crate::config::ReflectionMode::IncrementalOnly => {
-            replay::filter_since(episodes_all, cutoff)
-        }
-    };
-    let mut cfg = replay::SamplerConfig::from_tunables(ctx.tunables);
-    if matches!(mode, crate::config::ReflectionMode::Full) {
-        // Full mode: no per-sleep cap. Each substantive cycle becomes a
-        // primary so the new dataset reflects current-Naomi's judgment
-        // of her entire history.
-        cfg.batch_cap = usize::MAX;
+    let horizon = ctx.tunables.hindsight_horizon;
+    let episodes = replay::eligibility_filter(episodes_all, horizon, &labeled);
+    if episodes.is_empty() {
+        return Ok(reflection::ReflectionStats::default());
     }
+
+    let mut cfg = replay::SamplerConfig::from_tunables(ctx.tunables);
+    // Sweep mode: no per-pass cap on batches. Cycles are labeled at
+    // most once across the lifetime of the trace, so there's no
+    // pathological case where lifting the cap explodes work — once a
+    // cycle ages in and gets labeled, it never re-enters the queue.
+    cfg.batch_cap = usize::MAX;
     let batches = replay::sample(episodes, cfg);
 
     let reflector = reflection::Reflector {
@@ -248,13 +303,24 @@ where
             truncation_min_chars: ctx.tunables.event_truncation_min_chars,
         },
         personality: ctx.personality,
-        // Parent sleep cycle id so per-batch SleepProgress markers
-        // group with the surrounding reflection phase in the TUI.
-        sleep_cycle_id: ctx.cycle_id,
+        sleep_cycle_id: ctx.parent_cycle_id,
     };
-    let stats = reflector.run(batches).await?;
-    // Flush so downstream phases (training, SHY) see what we wrote.
-    ctx.trace.fsync().await?;
+
+    let stats = match interrupt {
+        None => reflector.run(batches).await?,
+        Some(notify) => {
+            // Race the per-batch loop against the notify. `Reflector::run`
+            // is internally per-batch resilient — but it's a single
+            // future, so to actually cancel mid-batch we drop it here.
+            let run = reflector.run(batches);
+            tokio::pin!(run);
+            tokio::select! {
+                biased;
+                _ = notify.notified() => reflection::ReflectionStats::default(),
+                res = &mut run => res?,
+            }
+        }
+    };
     Ok(stats)
 }
 

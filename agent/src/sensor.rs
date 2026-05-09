@@ -1,14 +1,21 @@
 //! Sensor pipeline.
 //!
 //! A `Sensor` produces `Observation` events into the cycle driver. The
-//! pump polls every sensor non-blocking on each tick. Sensors that have
+//! pump polls every sensor non-blocking on each pass. Sensors that have
 //! nothing to say return `Ok(None)`.
 //!
 //! - `StdinChat` — wraps stdin via a background reader task pumping into
 //!   an mpsc channel; `poll` is a `try_recv`.
-//! - `ClockSensor` — heartbeat. Always emits a tick observation when at
-//!   least `interval` has elapsed since its last emission. This is the
-//!   always-on signal that lets the planner act in idle.
+//!
+//! There is no heartbeat sensor: the planner only wakes on real input
+//! (chat, tool results, process status). Background labeling is driven
+//! by the pump's idle-consolidation timer, not by a periodic tick fed
+//! to the planner.
+//!
+//! Chat sensors take a `wake_notify: Arc<Notify>` so the producer side
+//! of each input channel pings it on every line. The pump uses that
+//! notify to interrupt long-running idle work (consolidation) the
+//! moment a human types.
 //!
 //! Note: `context_pressure` and the rest of the neuromod bus are NOT
 //! sensors. The planner sees them every cycle through the neuromod
@@ -23,8 +30,8 @@ use async_trait::async_trait;
 use serde_json::json;
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::Notify;
 use tokio::sync::mpsc;
-use tokio::sync::Mutex;
 
 use naomi_trace::{Observation, Sensitivity};
 
@@ -48,14 +55,17 @@ pub trait Sensor: Send {
 }
 
 /// Reads lines from stdin via a background task and surfaces them through
-/// an mpsc channel. `poll` is a non-blocking `try_recv`.
+/// an mpsc channel. `poll` is a non-blocking `try_recv`. The bg reader
+/// pings `wake_notify` after every successful send so the pump can
+/// interrupt background work (e.g. idle consolidation) the moment a
+/// human types.
 pub struct StdinChat {
     rx: mpsc::Receiver<String>,
     closed: bool,
 }
 
 impl StdinChat {
-    pub fn new() -> Self {
+    pub fn new(wake_notify: Arc<Notify>) -> Self {
         let (tx, rx) = mpsc::channel::<String>(64);
         tokio::spawn(async move {
             let mut reader = BufReader::new(tokio::io::stdin());
@@ -68,18 +78,13 @@ impl StdinChat {
                         if tx.send(trimmed).await.is_err() {
                             break;
                         }
+                        wake_notify.notify_one();
                     }
                     Err(_) => break,
                 }
             }
         });
         Self { rx, closed: false }
-    }
-}
-
-impl Default for StdinChat {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -106,59 +111,6 @@ impl Sensor for StdinChat {
                 Ok(None)
             }
         }
-    }
-}
-
-/// Always-on heartbeat. Emits a `tick` observation when at least `interval`
-/// has elapsed. Carries time-since-last-cycle and time-since-last-sleep so
-/// the planner can decide it's time to nap or sleep on its own.
-pub struct ClockSensor {
-    interval: Duration,
-    last_emit: Option<Instant>,
-    started_at: Instant,
-    last_sleep: Arc<Mutex<Option<Instant>>>,
-}
-
-impl ClockSensor {
-    pub fn new(interval: Duration, last_sleep: Arc<Mutex<Option<Instant>>>) -> Self {
-        Self {
-            interval,
-            last_emit: None,
-            started_at: Instant::now(),
-            last_sleep,
-        }
-    }
-}
-
-#[async_trait]
-impl Sensor for ClockSensor {
-    fn name(&self) -> &str {
-        "clock"
-    }
-    async fn poll(&mut self) -> Result<Option<Observation>, SensorError> {
-        let now = Instant::now();
-        if let Some(last) = self.last_emit
-            && now.duration_since(last) < self.interval
-        {
-            return Ok(None);
-        }
-        self.last_emit = Some(now);
-        let secs_since_start = now.duration_since(self.started_at).as_secs();
-        let secs_since_sleep = match *self.last_sleep.lock().await {
-            Some(t) => now.saturating_duration_since(t).as_secs(),
-            None => secs_since_start,
-        };
-        Ok(Some(Observation {
-            channel: "clock".into(),
-            raw: json!({
-                "kind": "tick",
-                "uptime_s": secs_since_start,
-                "since_last_sleep_s": secs_since_sleep,
-            }),
-            structured: None,
-            source: Some("clock".into()),
-            sensitivity: Sensitivity::Public,
-        }))
     }
 }
 

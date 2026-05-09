@@ -51,7 +51,7 @@ pub use executor::{
     KillJobTool, Tool, ToolError, ToolKind, ToolRegistry, extract_reason, tool_def_for,
 };
 pub use hippocampus::{Hippocampus, HippoEpisode, HippoHit, InMemoryHippocampus};
-pub use ipc::IpcSensor;
+pub use ipc::{IpcSensor, NotifyingInputSender};
 pub use job_registry::{JobCompletion, JobRegistry, JobSnapshot, StepRef};
 pub use lifecycle::{LifecycleHandle, LifecycleSignal};
 pub use lifecycle_tools::{StartSleepTool, TakeNapTool};
@@ -63,9 +63,7 @@ pub use pump::{PumpCtx, run_pump};
 pub use python_tool::PythonTool;
 pub use read_doc::ReadDocChunkTool;
 pub use read_file::ReadFileTool;
-pub use sensor::{
-    ClockSensor, ProcessStatusSensor, Sensor, SensorError, StdinChat, ToolResultSensor,
-};
+pub use sensor::{ProcessStatusSensor, Sensor, SensorError, StdinChat, ToolResultSensor};
 pub use tui::{
     AmygdalaEntry, ExecutorEntry, PlanSnapshot, TappedPlanner, TuiBus, TuiSensor, run_tui,
     tui_layer,

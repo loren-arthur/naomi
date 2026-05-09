@@ -256,16 +256,24 @@ impl TuiBus {
 
 /// Sensor backed by the TUI's user-input channel. Mirrors `StdinChat`'s
 /// `Observation` shape exactly so the cycle can't tell them apart.
+///
+/// `wake_notify` is the same shared `Notify` that `run_tui` pings the
+/// instant a human submits a line. The TuiSensor itself doesn't need to
+/// ping it (the producer-side already did) — but the pump uses the same
+/// notify to interrupt idle work, so the field is here to make the
+/// dependency obvious from the type.
 pub struct TuiSensor {
     rx: UnboundedReceiver<String>,
     closed: bool,
+    _wake_notify: Arc<tokio::sync::Notify>,
 }
 
 impl TuiSensor {
-    pub fn new(rx: UnboundedReceiver<String>) -> Self {
+    pub fn new(rx: UnboundedReceiver<String>, wake_notify: Arc<tokio::sync::Notify>) -> Self {
         Self {
             rx,
             closed: false,
+            _wake_notify: wake_notify,
         }
     }
 }
@@ -1206,7 +1214,11 @@ pub fn apply_mouse(state: &mut UiState, m: MouseEvent) {
 /// Owns the terminal, draws on each tick, polls keyboard, drains inbound
 /// channels, sends user input out, and signals shutdown via the
 /// `LifecycleHandle` on Ctrl+C / Esc.
-pub async fn run_tui(bus: Arc<TuiBus>, lifecycle: LifecycleHandle) -> Result<()> {
+pub async fn run_tui(
+    bus: Arc<TuiBus>,
+    lifecycle: LifecycleHandle,
+    wake_notify: Arc<tokio::sync::Notify>,
+) -> Result<()> {
     let mut chat_rx = bus.take_chat_rx().await.expect("chat rx already taken");
     let mut thinking_rx = bus
         .take_thinking_rx()
@@ -1279,6 +1291,10 @@ pub async fn run_tui(bus: Arc<TuiBus>, lifecycle: LifecycleHandle) -> Result<()>
                     if !line.is_empty() {
                         state.ingest_chat(format!("user: {line}"));
                         let _ = bus.user_in_tx.send(line);
+                        // Kick the pump out of any idle work (e.g.
+                        // mid-flight consolidation) so the human's
+                        // line is processed in the very next cycle.
+                        wake_notify.notify_one();
                     }
                 }
                 InputAction::None => {}
@@ -1808,7 +1824,7 @@ mod tests {
     async fn tui_sensor_wraps_received_string_as_chat_observation() {
         let bus = TuiBus::new();
         let rx = bus.take_user_in_rx().await.expect("user rx");
-        let mut sensor = TuiSensor::new(rx);
+        let mut sensor = TuiSensor::new(rx, Arc::new(tokio::sync::Notify::new()));
 
         // Empty: poll returns None.
         assert!(sensor.poll().await.unwrap().is_none());

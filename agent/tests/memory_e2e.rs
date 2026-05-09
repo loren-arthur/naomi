@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use async_trait::async_trait;
 use serde_json::json;
 use tokio::sync::Mutex as TokioMutex;
+use tokio::sync::Notify;
 
 use naomi_inference::{
     AmygdalaTrunk, ChatCompletionRequest, ChatCompletionResponse, ChatRole, EmbedRequest,
@@ -388,6 +389,7 @@ async fn consolidation_writes_event_and_updates_index() {
         sensors: &mut sensors,
         lifecycle: LifecycleHandle::new(),
         last_sleep: Arc::new(TokioMutex::new(None)),
+        wake_notify: Arc::new(Notify::new()),
         tui_bus: None,
         speech_sink: SpeechSink::default(),
         supervisor: None,
@@ -749,11 +751,18 @@ async fn reflection_emits_judgment_divergence() {
     let trace = TraceWriter::open(&dir, 64).await.unwrap();
     let clock = Clock::new();
     let mut hippo = InMemoryHippocampus::new(8);
+    #[allow(deprecated)]
     let tunables = Tunables {
         replay_priority_floor: 0.0,
         reflection_batch_cap: 1,
         rpe_train_floor: 0.3,
         valence_train_floor: 0.3,
+        // This test builds a tiny 1-2 cycle trace and asserts on
+        // labeling output. The default `hindsight_horizon=5` would
+        // gate every cycle out via the eligibility filter (sweep
+        // mode requires `horizon` future cycles). Set to 0 here
+        // since we're testing label emission, not hindsight depth.
+        hindsight_horizon: 0,
         ..Default::default()
     };
     let judge = DivergenceJudge {
@@ -880,24 +889,40 @@ struct EligibilityJudge {
 impl ReflectionJudge for EligibilityJudge {
     async fn judge(
         &self,
-        _req: ChatCompletionRequest,
+        req: ChatCompletionRequest,
     ) -> Result<ChatCompletionResponse, InferenceError> {
+        // Only emit a label whose target event is actually in the
+        // batch the judge was asked about. The reflector now runs as a
+        // sweep — each eligible cycle becomes the primary of its own
+        // batch — so emitting bilateral labels every call duplicates
+        // judgments. Real judges only label what's in front of them;
+        // this stub does the same by scanning the rendered prompt.
+        let prompt_text = req
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut labels = Vec::new();
+        if prompt_text.contains(&self.eligible_target) {
+            labels.push(json!({
+                "target_event_id": self.eligible_target,
+                "label_kind": "goal_progress",
+                "value": 0.9,
+                "rationale": "clears RPE floor and salience"
+            }));
+        }
+        if prompt_text.contains(&self.ineligible_target) {
+            labels.push(json!({
+                "target_event_id": self.ineligible_target,
+                "label_kind": "goal_progress",
+                "value": 0.9,
+                "rationale": "clears RPE but cycle has no salience"
+            }));
+        }
         let body = json!({
             "summary": "eligibility test",
-            "outcome_labels": [
-                {
-                    "target_event_id": self.eligible_target,
-                    "label_kind": "goal_progress",
-                    "value": 0.9,
-                    "rationale": "clears RPE floor and salience"
-                },
-                {
-                    "target_event_id": self.ineligible_target,
-                    "label_kind": "goal_progress",
-                    "value": 0.9,
-                    "rationale": "clears RPE but cycle has no salience"
-                }
-            ],
+            "outcome_labels": labels,
             "preferences": []
         });
         Ok(ChatCompletionResponse {
@@ -1106,20 +1131,21 @@ async fn eligibility_filters_shy_and_populates_sleep_cycle_end() {
 
     let trace = TraceWriter::open(&dir, 64).await.unwrap();
     let clock = Clock::new();
+    #[allow(deprecated)]
     let tunables = Tunables {
         replay_priority_floor: 0.0,
-        // Cap at one batch so the judge labels each commit exactly
-        // once; otherwise multi-batch runs label both commits per batch
-        // and the eligible/ineligible counts double. The cap is only
-        // honored in IncrementalOnly mode — Full (the default) lifts
-        // it. This test isn't testing batch-cap semantics, so opt out.
-        reflection_mode: naomi_orchestrator::config::ReflectionMode::IncrementalOnly,
         reflection_batch_cap: 1,
-        // Single primary per batch + one context episode; the judge's
-        // two labels target events in both cycles, so both must be
-        // visible in the batch for the labels to validate.
+        // Single primary, no context. The cycle-aware judge stub
+        // emits only the label whose target appears in the prompt;
+        // with no context, each batch's prompt mentions only its own
+        // primary's events, so each cycle gets exactly one label
+        // across the sweep.
         batch_size_primary: 1,
-        batch_size_context: 1,
+        batch_size_context: 0,
+        // Tiny 2-cycle trace; default horizon=5 would gate everything
+        // out of the eligibility filter. We're testing eligibility +
+        // SHY behavior, not hindsight depth.
+        hindsight_horizon: 0,
         rpe_train_floor: 0.3,
         valence_train_floor: 0.3,
         shy_hippo_decay: 0.5,

@@ -4,8 +4,16 @@
 //! emitted observation → check the lifecycle handle → maybe nap, sleep,
 //! or shut down → loop. Cadence is *paced by planner inference* when
 //! there's work; only when every sensor returned `None` does the pump
-//! sleep `idle_poll_interval_ms` to avoid busy-waiting. Idle "thinking"
-//! cadence is set by the `ClockSensor`'s own interval, not the pump.
+//! sleep `idle_poll_interval_ms` to avoid busy-waiting.
+//!
+//! There is no heartbeat tick. The planner only wakes on real signal
+//! (chat, tool results, process_status). When the human has been silent
+//! for `idle_consolidation_interval_ms` (default 5 min), the pump
+//! triggers a hippo-consolidation/labeling pass directly — it does NOT
+//! feed the planner an idle observation. That consolidation is
+//! interruptable: a chat line pings `wake_notify`, the pump wins the
+//! race, drops the consolidation future, and the human's input is
+//! processed in the very next cycle.
 //!
 //! The pump owns the lifecycle bracket: it emits `NapStart`/`NapEnd`
 //! and `SleepCycleStart`/`SleepCycleEnd`, clears the appropriate
@@ -17,6 +25,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::Mutex as TokioMutex;
+use tokio::sync::Notify;
 
 use naomi_inference::{
     AdapterId, AmygdalaTrunk, ChatCompletionRequest, ChatMessage, Embedder, Planner,
@@ -60,11 +69,17 @@ pub struct PumpCtx<'a, P: ?Sized, E: ?Sized, A: ?Sized, H> {
     pub adapter_id: Option<AdapterId>,
     pub sensors: &'a mut Vec<Box<dyn Sensor>>,
     pub lifecycle: LifecycleHandle,
-    /// Wall-clock-ish stamp of the most recent sleep. Read by the
-    /// `ClockSensor` so the planner sees `since_last_sleep_s`. The pump
-    /// updates this when `run_sleep` finishes; nap doesn't touch it
-    /// (nap is short-term reset, not consolidation).
+    /// Wall-clock-ish stamp of the most recent sleep. The pump updates
+    /// this when `run_sleep` finishes; nap doesn't touch it (nap is the
+    /// labeling pass, not the full sleep cycle).
     pub last_sleep: Arc<TokioMutex<Option<Instant>>>,
+    /// Shared notify pinged by every chat-input producer (StdinChat bg
+    /// reader, IPC `POST /input` handler, TUI submit handler). The pump
+    /// `select!`s against `wake_notify.notified()` while running idle
+    /// consolidation so a human line aborts the consolidation
+    /// immediately. Also used to break out of the idle-poll sleep when
+    /// input arrives.
+    pub wake_notify: Arc<Notify>,
     /// Optional sink for TUI debug-pane events. `None` outside `--tui`.
     pub tui_bus: Option<Arc<TuiBus>>,
     /// Where to deliver Naomi's free-text speech (anything outside
@@ -84,6 +99,15 @@ where
     H: Hippocampus,
 {
     let idle_poll = Duration::from_millis(ctx.config.tunables.idle_poll_interval_ms);
+    let idle_consolidation_after =
+        Duration::from_millis(ctx.config.tunables.idle_consolidation_interval_ms);
+    // Track the wall-clock of the most recent human (chat-channel)
+    // input. Drives the idle-consolidation timer below.
+    let mut last_input_at: Instant = Instant::now();
+    // Set after a successful (or interrupted) idle-consolidation pass
+    // so we don't spin re-running it every poll until the human types
+    // again. Cleared the moment new chat input arrives.
+    let mut idle_consolidated: bool = false;
     loop {
         // 1) Poll all sensors non-blocking.
         let mut observations = Vec::new();
@@ -93,18 +117,39 @@ where
             }
         }
 
-        // If no sensor fired, sleep just long enough to avoid a busy
-        // spin and try again. The clock sensor's own interval controls
-        // idle-thought cadence; the pump's job is only to not busy-wait.
         if observations.is_empty() {
-            tokio::time::sleep(idle_poll).await;
+            // 1a) No sensor fired. Decide between: run idle
+            //     consolidation, or just sleep idle_poll.
+            //
+            // Idle consolidation fires at most once per idle window —
+            // we set `idle_consolidated` so we don't re-run on every
+            // empty poll. New chat input clears the flag below, which
+            // re-arms the next 5-minute timer.
+            if !idle_consolidated && last_input_at.elapsed() >= idle_consolidation_after {
+                run_idle_consolidation(ctx).await?;
+                idle_consolidated = true;
+                continue;
+            }
+            // Sleep idle_poll, but break early on wake_notify so a
+            // human line is processed without waiting up to idle_poll.
+            let notified = ctx.wake_notify.notified();
+            tokio::pin!(notified);
+            let _ = tokio::time::timeout(idle_poll, &mut notified).await;
             continue;
+        }
+
+        // 1b) An observation fired. If any of them is human chat,
+        //     reset the idle-consolidation arming so a fresh 5-minute
+        //     window starts after this turn settles.
+        if observations.iter().any(|o| o.channel == "chat") {
+            last_input_at = Instant::now();
+            idle_consolidated = false;
         }
 
         // 2) One cycle per tick — the planner sees the whole bundle of
         //    observations from this poll in a single call. Splitting a
         //    tick into N cycles let the planner re-act on stale context
-        //    (heartbeat → planner → user line → planner sees its own
+        //    (sensor → planner → user line → planner sees its own
         //    just-pushed reply → loops).
         let mut cycle_ctx = CycleCtx {
             config: ctx.config,
@@ -133,6 +178,143 @@ where
             LifecycleSignal::RequestNap => run_nap(ctx).await?,
             LifecycleSignal::RequestSleep => run_sleep(ctx).await?,
             LifecycleSignal::Shutdown => return Ok(()),
+        }
+    }
+}
+
+/// Idle-triggered hippo consolidation: when the human has been silent
+/// for `idle_consolidation_interval_ms`, the pump runs a labeling pass
+/// over the recent thread's episodes. Wrapped in a `select!` against
+/// `wake_notify` so a human line aborts the in-flight LLM call and
+/// the user never waits on background labeling.
+///
+/// Emits a `NapStart`/`NapEnd` bracket with `trigger_reason: "idle"`
+/// so subscribers (TUI status header, trace consumers) see the
+/// transition the same way they do for planner-decided naps. If the
+/// consolidation is interrupted, the bracket still closes — partial
+/// annotations are fine because the trace is append-only and the next
+/// idle window (or planner-decided nap) will redo the missing ones.
+async fn run_idle_consolidation<P, E, A, H>(
+    ctx: &mut PumpCtx<'_, P, E, A, H>,
+) -> Result<(), OrchestratorError>
+where
+    P: Planner + ?Sized,
+    E: ?Sized,
+    A: AmygdalaTrunk + ?Sized,
+    H: Hippocampus,
+{
+    let cycle_id = CycleId::new();
+    let start = Event::new(
+        ctx.clock,
+        cycle_id,
+        None,
+        ctx.thread_id,
+        Payload::NapStart(NapStart {
+            trigger_reason: "idle".into(),
+        }),
+    );
+    let nap_start_id = start.event_id;
+    ctx.trace.write(start).await?;
+    let _ = announce_mode(ctx, cycle_id, Some(nap_start_id), Mode::Nap).await?;
+
+    // Tier 1: hippocampus-side labeling (refined summaries, tags,
+    // entities, relations). Cheap-ish — one planner call over the
+    // recent thread. Improves retrieval the moment it lands.
+    let mut interrupted = false;
+    if ctx.config.tunables.nap_consolidation_enabled {
+        let notify = ctx.wake_notify.clone();
+        interrupted = {
+            let consolidate = consolidate_recent_thread(ctx, cycle_id);
+            tokio::pin!(consolidate);
+            tokio::select! {
+                biased;
+                _ = notify.notified() => true,
+                res = &mut consolidate => {
+                    if let Err(err) = res {
+                        warn!(error = %err, "idle consolidation failed; continuing");
+                    }
+                    false
+                }
+            }
+        };
+        if interrupted {
+            info!("idle consolidation interrupted by user input");
+        }
+    }
+
+    // Tier 2: training-side reflection (planner-as-judge produces
+    // OutcomeLabel + PlannerPreference + JudgmentDivergence over
+    // cycles old enough to have full hindsight and not yet labeled).
+    // Only attempted if tier 1 wasn't interrupted — once the user
+    // typed, we want out of background work entirely.
+    //
+    // Each batch is a planner call, so this is the heavier tier; the
+    // shared `run_reflection_pass` races the entire reflector against
+    // the same notify so input still wins.
+    if !interrupted {
+        let stats = run_idle_reflection(ctx).await?;
+        if stats.batches > 0 {
+            info!(
+                batches = stats.batches,
+                outcome_labels = stats.outcome_labels,
+                "idle reflection labeled cycles",
+            );
+        }
+    }
+
+    let end = Event::new(
+        ctx.clock,
+        cycle_id,
+        None,
+        ctx.thread_id,
+        Payload::NapEnd(NapEnd {
+            summary_text: String::new(),
+        }),
+    );
+    ctx.trace.write(end).await?;
+    ctx.trace.fsync().await?;
+
+    let _ = announce_mode(ctx, cycle_id, None, Mode::Wake).await?;
+    Ok(())
+}
+
+/// Idle reflection: run the unified `run_reflection_pass` against
+/// unlabeled-and-eligible cycles, racing the entire reflector future
+/// against `wake_notify` so a chat input drops it. Returns whatever
+/// stats accumulated up to the cancellation point. Best-effort — any
+/// reflection error logs and returns empty stats so it can't bring
+/// down the idle pump.
+async fn run_idle_reflection<P, E, A, H>(
+    ctx: &mut PumpCtx<'_, P, E, A, H>,
+) -> Result<sleep::reflection::ReflectionStats, OrchestratorError>
+where
+    P: Planner + ?Sized,
+    E: ?Sized,
+    A: ?Sized,
+    H: Hippocampus,
+{
+    // Reflection wants a `ReflectionJudge`. The planner already
+    // implements judging via the `PlannerAsJudge` adapter — same
+    // wrapper sleep uses.
+    let judge = PlannerAsJudge(ctx.planner);
+    let personality = ctx.config.prompts.get_or("personality", "");
+    let bracket_cycle = CycleId::new();
+    let pass_ctx = sleep::ReflectionPassCtx {
+        naomi_id: ctx.config.naomi_id,
+        data_dir: &ctx.config.data_dir,
+        clock: ctx.clock,
+        trace: ctx.trace,
+        judge: &judge,
+        tunables: &ctx.config.tunables,
+        thread_id: ctx.thread_id,
+        personality,
+        parent_cycle_id: bracket_cycle,
+    };
+    match sleep::run_reflection_pass(pass_ctx, Some(ctx.wake_notify.as_ref())).await {
+        Ok(stats) => Ok(stats),
+        Err(err) => {
+            warn!(error = %err, "idle reflection failed; continuing");
+            Ok(sleep::reflection::ReflectionStats::default())
         }
     }
 }
@@ -777,6 +959,7 @@ mod tests {
             sensors: &mut sensors,
             lifecycle: LifecycleHandle::new(),
             last_sleep: Arc::new(TokioMutex::new(None)),
+            wake_notify: Arc::new(Notify::new()),
             tui_bus: None,
             speech_sink: SpeechSink::default(),
             supervisor: None,

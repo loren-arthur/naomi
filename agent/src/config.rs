@@ -31,21 +31,6 @@ pub struct Config {
     pub training_mode: TrainingMode,
 }
 
-/// Reflection scope per sleep. See the doc comment on
-/// `Tunables::reflection_mode`.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub enum ReflectionMode {
-    /// Re-reflect on every substantive wake cycle in the trace each sleep.
-    /// Default — yields a self-consistent training dataset (current-Naomi's
-    /// judgment of her entire history) at the cost of growing per-sleep
-    /// reflection time.
-    #[default]
-    Full,
-    /// Reflect only on cycles produced since the most recent
-    /// `SleepCycleStart`. Cheap; old judgments freeze.
-    IncrementalOnly,
-}
-
 /// The numerical knobs the cycle reads. Defaults are starting guesses; see
 /// `docs/tunables.md`.
 #[derive(Copy, Clone, Debug)]
@@ -78,11 +63,16 @@ pub struct Tunables {
     /// polls; user-input latency is bounded by this. Cycle cadence under
     /// load is paced by planner inference, not by this value.
     pub idle_poll_interval_ms: u64,
-    /// How often the `ClockSensor` heartbeats. This is the cadence of
-    /// "idle thought" — the planner runs this often even when no other
-    /// sensor has anything to say, so Naomi can decide on her own to
-    /// nap, sleep, reflect, or research.
-    pub clock_interval_ms: u64,
+    /// How long the pump waits with no human input before triggering a
+    /// hippo-consolidation/labeling pass on its own. Default 5 minutes.
+    /// Reset by chat-channel observations; the consolidation that fires
+    /// is interruptable — a human line drops it immediately so the user
+    /// never waits on background labeling.
+    pub idle_consolidation_interval_ms: u64,
+    /// Cadence at which `ProcessStatusSensor` snapshots in-flight async
+    /// jobs. Independent of any planner-wake signal — this just paces
+    /// the snapshot, nothing else.
+    pub process_status_interval_ms: u64,
     /// Approximate token budget the planner is configured for. Used at
     /// the top of each cycle to compute `context_pressure` from rendered
     /// WM size: `pressure = chars/4 / budget`, clamped to `[0, 1]`. Set
@@ -120,19 +110,13 @@ pub struct Tunables {
     pub replay_priority_floor: f32,
     /// Reflection: downstream cycles included as hindsight context per episode.
     pub hindsight_horizon: usize,
-    /// Reflection: cap on batches processed per sleep cycle (cost ceiling).
-    /// Honored only in `IncrementalOnly` mode; `Full` mode lifts it so
-    /// every substantive cycle is reflected on each sleep.
+    /// Retained for compat with on-disk Tunables blobs; reflection now
+    /// runs as a label-once sweep over `eligibility_filter`-passing
+    /// cycles in both idle and sleep, so neither pass caps batches —
+    /// each cycle gets reflected on at most once across the lifetime
+    /// of the trace.
+    #[deprecated(note = "no longer used; sweep mode lifts the cap")]
     pub reflection_batch_cap: usize,
-    /// Reflection scope per sleep:
-    /// - `Full` (default): re-reflect on every substantive wake cycle in
-    ///   the trace. The dataset builders take the most-recent
-    ///   `OutcomeLabel`/`PlannerPreference` per subject, so each sleep
-    ///   trains on current-Naomi's judgment of her entire history.
-    ///   Append-only: old labels stay in the trace as audit history.
-    /// - `IncrementalOnly`: only reflect on cycles produced since the
-    ///   most recent `SleepCycleStart`. Cheaper; old judgments freeze.
-    pub reflection_mode: ReflectionMode,
     /// SHY: per-cycle multiplier on hippocampus episode `replay_priority`.
     pub shy_hippo_decay: f32,
     /// SHY: bump added to `replay_priority` when a cycle's reflection labels
@@ -217,7 +201,8 @@ impl Default for Tunables {
             retrieval_salience_weight: 0.5,
             trace_queue_capacity: 256,
             idle_poll_interval_ms: 50,
-            clock_interval_ms: 30_000,
+            idle_consolidation_interval_ms: 300_000,
+            process_status_interval_ms: 30_000,
             context_token_budget: 6000,
             context_token_hard_cap: 11000,
             recent_trace_cap: 32,
@@ -226,7 +211,6 @@ impl Default for Tunables {
             replay_priority_floor: 0.0,
             hindsight_horizon: 5,
             reflection_batch_cap: 8,
-            reflection_mode: ReflectionMode::default(),
             shy_hippo_decay: 0.95,
             shy_reinforce_bump: 0.1,
             shy_reinforce_threshold: 0.5,

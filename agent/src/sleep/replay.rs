@@ -6,11 +6,13 @@
 //! `replay_priority_floor`, and assembles `(primary, context)` batches
 //! ready for reflection.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
-use naomi_trace::{CycleId, EpisodeWrite, Event, EventId, HippoWrite, Payload};
+use naomi_trace::{
+    CycleId, EpisodeWrite, Event, EventId, HippoWrite, OutcomeLabelKind, Payload,
+};
 use thiserror::Error;
 use tokio::fs;
 
@@ -80,12 +82,16 @@ pub struct SamplerConfig {
 
 impl SamplerConfig {
     pub fn from_tunables(t: &crate::config::Tunables) -> Self {
+        // `reflection_batch_cap` is retained on Tunables for on-disk
+        // compat but no longer drives the sampler — the sweep lifts
+        // the cap so each eligible cycle yields a primary, and the
+        // label-once filter ensures bounded total work.
         Self {
             batch_size_primary: t.batch_size_primary,
             batch_size_context: t.batch_size_context,
             replay_priority_floor: t.replay_priority_floor,
             hindsight_horizon: t.hindsight_horizon,
-            batch_cap: t.reflection_batch_cap,
+            batch_cap: usize::MAX,
         }
     }
 }
@@ -139,10 +145,65 @@ pub fn last_sleep_cutoff(events: &[Event]) -> Option<DateTime<Utc>> {
         .max()
 }
 
-/// Drop episodes that started at or before `cutoff`. Used by
-/// `ReflectionMode::IncrementalOnly` to scope reflection to "wake
-/// cycles since last sleep". When `cutoff` is `None` (first-ever
-/// sleep) every episode passes through.
+/// Set of cycle ids that already have a `GoalProgress` `OutcomeLabel`
+/// in the trace. Used by both idle and sleep reflection to avoid
+/// re-labeling cycles that have already been judged.
+///
+/// Why `GoalProgress` specifically: the reflector emits multiple
+/// `OutcomeLabel`s per primary cycle (`GoalProgress`, `Valence`,
+/// `Arousal`, `Novelty`), but `GoalProgress` is the always-present
+/// per-cycle RPE label. Treating *any* `OutcomeLabel` as the marker
+/// would incorrectly count a cycle as labeled when only its
+/// `AmygdalaReadout`-targeted Valence/Arousal labels exist (which the
+/// reflector emits one-per-readout, not one-per-cycle).
+pub fn cycles_labeled_for_reflection(events: &[Event]) -> HashSet<CycleId> {
+    // Build event_id → cycle_id once so the per-label lookup is O(1).
+    let event_to_cycle: HashMap<EventId, CycleId> =
+        events.iter().map(|e| (e.event_id, e.cycle_id)).collect();
+    let mut labeled = HashSet::new();
+    for ev in events {
+        if let Payload::OutcomeLabel(label) = &ev.payload {
+            if matches!(label.label_kind, OutcomeLabelKind::GoalProgress) {
+                if let Some(&subject_cycle) = event_to_cycle.get(&label.subject_event_id) {
+                    labeled.insert(subject_cycle);
+                }
+            }
+        }
+    }
+    labeled
+}
+
+/// Filter episodes down to those that are reflection-eligible:
+/// 1. Old enough to have hindsight available — at least `horizon`
+///    substantive episodes follow them in the trace. The most-recent
+///    `horizon` episodes are dropped because their hindsight chain
+///    would be shorter than the configured horizon and any label
+///    written now would have to be re-labeled later anyway.
+/// 2. Not already in `labeled_cycles`. Both idle and sleep reflection
+///    use this so labels are written once and only once per cycle.
+///
+/// Episode order is the trace-arrival order produced by
+/// `build_episodes`. Returns the kept episodes in the same order.
+pub fn eligibility_filter(
+    episodes: Vec<Episode>,
+    horizon: usize,
+    labeled_cycles: &HashSet<CycleId>,
+) -> Vec<Episode> {
+    if episodes.len() <= horizon {
+        return Vec::new();
+    }
+    let cutoff = episodes.len() - horizon;
+    episodes
+        .into_iter()
+        .take(cutoff)
+        .filter(|ep| !labeled_cycles.contains(&ep.cycle_id))
+        .collect()
+}
+
+/// Drop episodes that started at or before `cutoff`. Retained for the
+/// legacy `ReflectionMode::IncrementalOnly` path; new code should use
+/// `eligibility_filter` which gates on horizon + label-presence
+/// instead of a sleep-cutoff timestamp.
 pub fn filter_since(episodes: Vec<Episode>, cutoff: Option<DateTime<Utc>>) -> Vec<Episode> {
     let Some(cutoff) = cutoff else {
         return episodes;
@@ -523,6 +584,96 @@ mod tests {
         // Top priority (0.5) primary first, second batch primary 0.4.
         assert_eq!(batches[0].primaries[0].replay_priority, 0.5);
         assert_eq!(batches[1].primaries[0].replay_priority, 0.4);
+    }
+
+    #[test]
+    fn eligibility_filter_drops_recent_horizon_and_already_labeled() {
+        // 6 substantive cycles in chronological order. With horizon=2,
+        // the most-recent 2 cycles are too fresh to label (no full
+        // hindsight); the oldest 4 are eligible. Then mark cycle 1 as
+        // already labeled — the filter should keep cycles 0, 2, 3.
+        let mut events = Vec::new();
+        for i in 0..6 {
+            events.extend(cycle_with_priority(0.5, 100 + i as i64 * 10));
+        }
+        let eps = build_episodes(events);
+        assert_eq!(eps.len(), 6);
+        let already_labeled: HashSet<CycleId> = [eps[1].cycle_id].into_iter().collect();
+        let kept = eligibility_filter(eps.clone(), 2, &already_labeled);
+        let kept_ids: Vec<CycleId> = kept.iter().map(|e| e.cycle_id).collect();
+        assert_eq!(
+            kept_ids,
+            vec![eps[0].cycle_id, eps[2].cycle_id, eps[3].cycle_id],
+            "kept = oldest 4 minus the labeled one"
+        );
+    }
+
+    #[test]
+    fn eligibility_filter_returns_empty_when_too_few_cycles() {
+        let mut events = Vec::new();
+        for i in 0..3 {
+            events.extend(cycle_with_priority(0.5, 100 + i as i64 * 10));
+        }
+        let eps = build_episodes(events);
+        // horizon=5 is greater than total cycles → nothing is old enough.
+        let kept = eligibility_filter(eps, 5, &HashSet::new());
+        assert!(kept.is_empty());
+    }
+
+    #[test]
+    fn cycles_labeled_for_reflection_finds_only_goalprogress_subjects() {
+        // Build one cycle, then synthesize an OutcomeLabel with kind
+        // GoalProgress targeting one of its events. The function should
+        // return a set containing the cycle's id.
+        let cycle_events = cycle_with_priority(0.5, 100);
+        let target_event_id = cycle_events[0].event_id;
+        let cycle_id = cycle_events[0].cycle_id;
+
+        // A second cycle, labeled only with Valence — should NOT appear
+        // in the labeled set (Valence is per-readout, not per-cycle).
+        let other_cycle_events = cycle_with_priority(0.5, 200);
+        let other_target = other_cycle_events[0].event_id;
+
+        let label_event = Event {
+            event_id: EventId::new(),
+            schema_version: 1,
+            timestamp_mono_ns: 0,
+            timestamp_wall: ts(300),
+            cycle_id: CycleId::new(),
+            parent_id: None,
+            thread_id: None,
+            payload: Payload::OutcomeLabel(naomi_trace::OutcomeLabel {
+                subject_event_id: target_event_id,
+                label_kind: OutcomeLabelKind::GoalProgress,
+                value: 0.5,
+                rationale: "test".into(),
+                training_eligible: true,
+            }),
+        };
+        let valence_label = Event {
+            event_id: EventId::new(),
+            schema_version: 1,
+            timestamp_mono_ns: 1,
+            timestamp_wall: ts(301),
+            cycle_id: CycleId::new(),
+            parent_id: None,
+            thread_id: None,
+            payload: Payload::OutcomeLabel(naomi_trace::OutcomeLabel {
+                subject_event_id: other_target,
+                label_kind: OutcomeLabelKind::Valence,
+                value: 0.3,
+                rationale: "test".into(),
+                training_eligible: true,
+            }),
+        };
+        let mut all = cycle_events;
+        all.extend(other_cycle_events);
+        all.push(label_event);
+        all.push(valence_label);
+
+        let labeled = cycles_labeled_for_reflection(&all);
+        assert_eq!(labeled.len(), 1, "only the GoalProgress-targeted cycle counts");
+        assert!(labeled.contains(&cycle_id));
     }
 
     #[tokio::test]
