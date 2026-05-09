@@ -204,7 +204,7 @@ async fn run_idle_consolidation<P, E, A, H>(
 ) -> Result<(), OrchestratorError>
 where
     P: Planner + ?Sized,
-    E: ?Sized,
+    E: Embedder + ?Sized,
     A: AmygdalaTrunk + ?Sized,
     H: Hippocampus,
 {
@@ -264,6 +264,29 @@ where
                 outcome_labels = stats.outcome_labels,
                 "idle reflection labeled cycles",
             );
+        }
+    }
+
+    // Tier 3: distill the recent trace into curated memories under
+    // `memories/`. Walks the trace via a heuristic-picked window, then
+    // calls the planner with the memory-writing tool surface so any
+    // resulting writes flow through the same cap-std + corpus-indexer
+    // path the wake cycle uses. Best-effort: failure logs and the idle
+    // pump moves on. Interrupt-aware via the same race shape as Tier 1.
+    if !interrupted {
+        let notify = ctx.wake_notify.clone();
+        let consolidate = crate::consolidation::consolidate_to_memories(ctx);
+        tokio::pin!(consolidate);
+        tokio::select! {
+            biased;
+            _ = notify.notified() => {
+                info!("memory consolidation interrupted by user input");
+            }
+            res = &mut consolidate => match res {
+                Ok(n) if n > 0 => info!(memory_edits = n, "memory consolidation applied edits"),
+                Ok(_) => {}
+                Err(err) => warn!(error = %err, "memory consolidation failed; continuing"),
+            }
         }
     }
 

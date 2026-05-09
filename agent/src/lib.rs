@@ -12,6 +12,7 @@
 
 pub mod bash;
 pub mod config;
+pub mod consolidation;
 pub mod cycle;
 pub mod deep_recall;
 pub mod dev_stubs;
@@ -48,6 +49,7 @@ pub mod write_file;
 
 pub use bash::BashTool;
 pub use config::{Config, OrchestratorError, Tunables};
+pub use consolidation::consolidate_to_memories;
 pub use corpus_embedder::{CorpusEmbedError, CorpusEmbedder};
 pub use cycle::{CycleCtx, SpeechSink, run_cycle};
 pub use deep_recall::DeepRecallTool;
